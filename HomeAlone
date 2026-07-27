@@ -151,11 +151,90 @@ do
     end
 end
 
--- cleaning TOOLS (the things you clean WITH) — never highlight these
+-- The things you clean WITH. Still highlighted, just in their own colour so
+-- they are easy to tell apart from the mess itself.
 local CLEANING_TOOLS = {
     sponge = true, mop = true, sprayBottle = true, sprayBotttleTwo = true,
     waterCan = true, janitorCart = true,
 }
+
+-- Fixed props that tasks are done AT (wash the dishes at the Sink, cook with
+-- the Fridge / PizzaStuff, water the plants in the Livingroom). These are not
+-- in Data.Items, so they need naming.
+local FIXTURE_NAMES = {
+    Sink = true, Fridge = true, PizzaStuff = true, Stove = true, Oven = true,
+    Corkboard = true, TasksSheet = true, WifiCode = true, Phone = true,
+    ["Plant Vase"] = true, ["Flower Pot"] = true, Potted_Floral_Ivy_A = true,
+    ["Coffee Maker"] = true,
+}
+
+-- The watering task uses several pot models and they are not named alike, so
+-- match on the word as well instead of listing every one by hand.
+local FIXTURE_PATTERNS = {
+    "plant", "flower pot", "vase", "potted", "ivy",   -- watering task
+    "coffee",                                          -- coffee maker task
+    "window", "winow",                                 -- cleanWindow ("Winow11" is
+                                                       -- misspelled in the game)
+}
+
+-- containers we must not light up as one big blob
+local FIXTURE_SKIP = { Windows = true, Flowers = true, FlowerGrass = true }
+
+local function matchesFixturePattern(name)
+    if FIXTURE_SKIP[name] then return false end
+    local lower = name:lower()
+    for _, word in ipairs(FIXTURE_PATTERNS) do
+        if lower:find(word, 1, true) then return true end
+    end
+    return false
+end
+
+local ESP_COLORS = {
+    item    = Color3.fromRGB( 80, 220, 120),   -- mess to clean up
+    tool    = Color3.fromRGB( 80, 180, 255),   -- cleaning equipment
+    fixture = Color3.fromRGB(255, 210,  60),   -- task stations
+}
+
+-- Areas that look like the house but are not part of any task. The neighbour's
+-- cottage has its own windows and planters, which is why everything across the
+-- street lit up once the quest filter was off.
+local EXCLUDED_AREAS = {
+    FrontNeighbour = true, HouseExterior = true, KarenHouse = true,
+    Road = true, Police = true, Firefighter = true,
+}
+
+local function inExcludedArea(o)
+    local node = o
+    for _ = 1, 8 do
+        node = node.Parent
+        if not node or node == workspace then return false end
+        if EXCLUDED_AREAS[node.Name] then return true end
+    end
+    return false
+end
+
+-- Task props only count inside our own house
+local function inMainHouse(o)
+    local gp = workspace:FindFirstChild("Gameplay")
+    local mh = gp and gp:FindFirstChild("MainHouse")
+    if not mh then return false end
+    return o:IsDescendantOf(mh)
+end
+
+-- what kind of thing is this, if any
+local function espCategory(o)
+    local name = o.Name
+    if ITEM_NAMES[name] then
+        -- loose props can be anywhere, but never in the neighbour's plot
+        if inExcludedArea(o) then return nil end
+        return CLEANING_TOOLS[name] and "tool" or "item"
+    end
+    -- fixtures are fixed furniture: only ours counts
+    if not inMainHouse(o) then return nil end
+    if FIXTURE_NAMES[name] then return "fixture" end
+    if matchesFixturePattern(name) then return "fixture" end
+    return nil
+end
 
 local function gameplayFolder()
     return workspace:FindFirstChild("Gameplay")
@@ -169,16 +248,45 @@ local function objPos(o)
     return nil
 end
 
--- a cleanable = a real item that is NOT a cleaning tool
+-- anything worth drawing: mess, tool, or task station
 local function isCleanable(o)
     if not (o:IsA("Model") or o:IsA("BasePart")) then return false end
-    return ITEM_NAMES[o.Name] == true and not CLEANING_TOOLS[o.Name]
+    return espCategory(o) ~= nil
+end
+
+-- The game marks whatever belongs to the task you are on with its own
+-- Highlight called "TaskHighLight". That is a far better filter than guessing,
+-- so "quest only" simply means: does the game consider this part of the task.
+local questOnly = true
+
+-- defined further down (needs the task data modules); used by the ESP filter
+local fixtureMatchesActiveTask
+local allTasksDone
+
+-- The marker is not always called TaskHighLight and is not always a direct
+-- child (the plant pots keep theirs further down), so accept any Highlight the
+-- game added — ours are all named SXH_*.
+local function hasGameMarker(o, depth)
+    if depth > 3 then return false end
+    for _, d in ipairs(o:GetChildren()) do
+        if d:IsA("Highlight") and d.Name:sub(1, 4) ~= "SXH_" then return true end
+        if d:IsA("Model") or d:IsA("Folder") or d:IsA("BasePart") then
+            if hasGameMarker(d, depth + 1) then return true end
+        end
+    end
+    return false
+end
+
+local function isQuestTarget(o)
+    if not o or not o.Parent then return false end
+    return hasGameMarker(o, 0)
 end
 
 -- Scan results live here; a single timed scan fills them (see runScan below).
 -- Re-walking the tree inside every loop is what made the obfuscated build lag:
 -- an obfuscator turns each instruction into many, so hot loops pay it back hard.
 local itemCache    = {}
+local itemCat      = {}   -- [Instance] = "item" | "tool" | "fixture"
 local monsterCache = {}
 
 local function listCleanables()
@@ -191,9 +299,51 @@ local function clearItemEsp()
     for o, h in pairs(itemEspCache) do pcall(function() h:Destroy() end) end
     itemEspCache = {}
 end
-local function refreshItemEsp()
-    local seen = {}
+-- Quest-only must never leave you with an empty screen: if the game has not
+-- marked anything at all (marker missing on some props, task just started),
+-- fall back to showing everything for that pass.
+local function questFilterActive()
+    if not questOnly then return false end
     for _, o in ipairs(listCleanables()) do
+        if isQuestTarget(o) then return true end
+    end
+    return false
+end
+
+local function refreshItemEsp()
+    -- nothing left to do -> take every highlight down instead of leaving the
+    -- windows and stations lit for the rest of the round
+    if questOnly and allTasksDone and allTasksDone() then
+        clearItemEsp()
+        return
+    end
+
+    local seen = {}
+    local filtering = questFilterActive()
+    for _, o in ipairs(listCleanables()) do
+        -- Task stations (Sink, plant pots, windows, coffee maker) do not get a
+        -- game marker, so the quest filter must not hide them — they are fixed
+        -- furniture in our own house and always relevant.
+        -- Stations are matched against the task you are actually on. If the
+        -- task list cannot be read we keep showing them rather than hiding
+        -- something you might need.
+        local isFixture = itemCat[o] == "fixture"
+        local hide = false
+        if filtering then
+            if isFixture then
+                hide = (fixtureMatchesActiveTask(o) == false)
+            else
+                hide = not isQuestTarget(o)
+            end
+        end
+        if hide then
+            local stale = itemEspCache[o]
+            if stale then
+                pcall(function() stale:Destroy() end)
+                itemEspCache[o] = nil
+            end
+            continue
+        end
         seen[o] = true
         -- the game sometimes clears our Highlight (or the item was re-parented),
         -- so treat a missing/dead highlight as "not tagged yet" and redo it
@@ -202,11 +352,13 @@ local function refreshItemEsp()
             pcall(function() existing:Destroy() end)
             itemEspCache[o] = nil
         end
+        local colour = ESP_COLORS[itemCat[o] or "item"] or ESP_COLORS.item
         if not itemEspCache[o] then
             local ok, h = pcall(function()
                 local hl = Instance.new("Highlight")
-                hl.FillColor = Color3.fromRGB(80, 220, 120)
-                hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+                hl.Name = "SXH_ItemESP"
+                hl.FillColor = colour
+                hl.OutlineColor = colour
                 hl.FillTransparency = 0.55
                 hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
                 hl.Adornee = o
@@ -214,6 +366,12 @@ local function refreshItemEsp()
                 return hl
             end)
             if ok then itemEspCache[o] = h end
+        else
+            -- category can change once the scan learns more about it
+            pcall(function()
+                itemEspCache[o].FillColor = colour
+                itemEspCache[o].OutlineColor = colour
+            end)
         end
     end
     -- drop highlights for items no longer present (cleaned/removed)
@@ -297,18 +455,25 @@ local SCAN_CAP      = 400    -- max entries per cache
 
 local lastScanAt = 0
 
-local function walk(root, depth, items, mons)
+local function walk(root, depth, items, mons, cats, seen)
     if not root or depth > SCAN_DEPTH then return end
     for _, o in ipairs(root:GetChildren()) do
         local n = o.Name
         if MONSTER_NAMES[n] then
             if #mons < SCAN_CAP then mons[#mons + 1] = o end
-        elseif ITEM_NAMES[n] and not CLEANING_TOOLS[n] then
-            if #items < SCAN_CAP then items[#items + 1] = o end
-            -- an item model can still contain another item, so keep going
-            if o:IsA("Model") then walk(o, depth + 1, items, mons) end
-        elseif o:IsA("Folder") or o:IsA("Model") then
-            walk(o, depth + 1, items, mons)
+        else
+            local cat = espCategory(o)
+            if cat and not seen[o] then
+                if #items < SCAN_CAP then
+                    seen[o] = true
+                    items[#items + 1] = o
+                    cats[o] = cat
+                end
+            end
+            -- keep descending either way: a model can hold more of them
+            if o:IsA("Folder") or o:IsA("Model") then
+                walk(o, depth + 1, items, mons, cats, seen)
+            end
         end
     end
 end
@@ -323,19 +488,38 @@ local function runScan(force)
     if not force and not scanDirty and os.clock() - lastScanAt < SCAN_INTERVAL then return end
     lastScanAt = os.clock()
     scanDirty  = false
-    local items, mons = {}, {}
-    pcall(function() walk(gameplayFolder(), 0, items, mons) end)
-    -- monsters may also sit outside Gameplay -> shallow sweep of workspace roots
+    local items, mons, cats, seen = {}, {}, {}, {}
+
+    -- the play area first
+    pcall(function() walk(gameplayFolder(), 0, items, mons, cats, seen) end)
+
+    -- Plenty of props sit at the workspace root instead (workspace.dishPile is
+    -- the obvious one), and the old sweep only descended into Folders, so those
+    -- were never picked up. Check every root child properly.
     pcall(function()
         for _, o in ipairs(workspace:GetChildren()) do
-            if MONSTER_NAMES[o.Name] then
-                if #mons < SCAN_CAP then mons[#mons + 1] = o end
-            elseif o:IsA("Folder") and o.Name ~= "Gameplay" then
-                walk(o, SCAN_DEPTH - 2, items, mons)
+            if o ~= gameplayFolder() then
+                local n = o.Name
+                if MONSTER_NAMES[n] then
+                    if #mons < SCAN_CAP then mons[#mons + 1] = o end
+                else
+                    local cat = espCategory(o)
+                    if cat and not seen[o] then
+                        if #items < SCAN_CAP then
+                            seen[o] = true
+                            items[#items + 1] = o
+                            cats[o] = cat
+                        end
+                    end
+                    if o:IsA("Folder") or o:IsA("Model") then
+                        walk(o, SCAN_DEPTH - 2, items, mons, cats, seen)
+                    end
+                end
             end
         end
     end)
-    itemCache, monsterCache = items, mons
+
+    itemCache, itemCat, monsterCache = items, cats, mons
 end
 
 -- mark dirty as soon as something relevant is added to the play area
@@ -432,17 +616,107 @@ local TasksData = grab(function() return require(DataFolder:WaitForChild("Tasks"
 -- items still lying around, grouped by name (what's left to clean)
 local function remainingItems()
     local counts = {}
+    local filtering = questFilterActive()
     for _, o in ipairs(listCleanables()) do
-        counts[o.Name] = (counts[o.Name] or 0) + 1
+        -- the tracker lists the mess, not the stations
+        if itemCat[o] ~= "fixture" and (not filtering or isQuestTarget(o)) then
+            counts[o.Name] = (counts[o.Name] or 0) + 1
+        end
     end
     return counts
 end
 
 -- the server's current active tasks (if exposed through Utils global)
+-- Which task is running right now. The value lives in the Utils store, but the
+-- key differs between builds, so try the likely ones and keep whatever answers.
+local TASK_KEYS = { "tasks", "task", "currentTask", "activeTasks", "playerTasks" }
+
+-- Returns  data, readable.
+-- "readable" matters on its own: an EMPTY task table means every job is done,
+-- which is different from not being able to read the store at all.
 local function activeTasks()
-    if not Utils then return nil end
-    local ok, res = pcall(function() return Utils.Value.client.readGlobal("tasks") end)
-    return ok and res or nil
+    if not Utils then return nil, false end
+    local firstTable = nil
+
+    for _, key in ipairs(TASK_KEYS) do
+        for _, reader in ipairs({ "readGlobal", "readOwner", "readPlayer" }) do
+            local ok, res = pcall(function()
+                if reader == "readPlayer" then
+                    return Utils.Value.client.readPlayer(LocalPlayer, key)
+                end
+                return Utils.Value.client[reader](key)
+            end)
+            if ok and type(res) == "table" then
+                if next(res) ~= nil then return res, true end
+                firstTable = firstTable or res      -- readable but empty
+            end
+        end
+    end
+
+    if firstTable then return firstTable, true end   -- everything finished
+    return nil, false                                 -- could not read it
+end
+
+-- Flatten whatever shape the store uses into a set of task ids.
+-- Returns  set, hasAny, readable
+local function activeTaskSet()
+    local set, any = {}, false
+    local data, readable = activeTasks()
+    if type(data) == "table" then
+        for k, v in pairs(data) do
+            local id
+            if type(v) == "string" then id = v
+            elseif type(k) == "string" then id = k
+            elseif type(v) == "table" then
+                id = v.id or v.task or v.name
+            end
+            if type(id) == "string" and id ~= "" then
+                set[id] = true
+                any = true
+            end
+        end
+    end
+    return set, any, readable
+end
+
+-- true once the store says there is nothing left to do
+function allTasksDone()
+    local _, any, readable = activeTaskSet()
+    return readable and not any
+end
+
+-- Which props belong to which task, so stations only light up for the task you
+-- are actually on instead of all of them at once.
+local TASK_FIXTURES = {
+    washDishes         = { "sink", "dish" },
+    cleanKitchen       = { "sink", "counter", "fridge" },
+    cookTomorrowsLunch = { "fridge", "pizza", "bread", "stove", "oven", "pan", "pasta" },
+    waterPlants        = { "plant", "flower pot", "vase", "potted", "ivy", "watercan" },
+    cleanWindow        = { "window", "winow" },
+    startCaffeeMaker   = { "coffee" },
+    pianoLesson        = { "piano" },
+    eliminateSpiderWeb = { "spiderweb" },
+    soakWater          = { "puddle", "mop" },
+    washBathroom       = { "bathroom", "toilet", "sponge" },
+    cleanChildrenRoom  = { "crayon", "cartoy", "basketball" },
+    clearParentRoom    = { "clothespile", "tshirt" },
+}
+
+-- true when this prop belongs to a task that is currently running
+function fixtureMatchesActiveTask(o)
+    local set, any, readable = activeTaskSet()
+    if readable and not any then return false end   -- every job finished
+    if not any then return nil end                  -- nil = task list unreadable
+    local lower = o.Name:lower()
+    for id in pairs(set) do
+        local words = TASK_FIXTURES[id]
+        if words then
+            for _, w in ipairs(words) do
+                if lower:find(w, 1, true) then return true end
+            end
+        end
+    end
+    return false
 end
 
 local function taskText(id)
@@ -473,17 +747,12 @@ end)
 -- once does nothing. Keep a list and re-apply on a timer.
 local promptList = {}
 
+-- No cooldown only: the hold time is removed so a prompt finishes the moment
+-- it is pressed. Enabled is left alone — the game decides what may be used.
 local function makeInstant(prompt)
     if not prompt or not prompt:IsA("ProximityPrompt") then return end
     promptList[prompt] = true
-    pcall(function()
-        prompt.Enabled              = true
-        prompt.HoldDuration         = 0
-        prompt.RequiresLineOfSight  = false
-        if prompt.MaxActivationDistance < 25 then
-            prompt.MaxActivationDistance = 25
-        end
-    end)
+    pcall(function() prompt.HoldDuration = 0 end)
 end
 
 task.spawn(function()
@@ -491,24 +760,19 @@ task.spawn(function()
 end)
 workspace.DescendantAdded:Connect(makeInstant)
 
--- re-apply, and drop prompts that were removed
-task.spawn(function()
-    while true do
-        for prompt in pairs(promptList) do
-            if prompt.Parent then
-                if not prompt.Enabled or prompt.HoldDuration > 0 then
-                    pcall(function()
-                        prompt.Enabled      = true
-                        prompt.HoldDuration = 0
-                    end)
-                end
-            else
-                promptList[prompt] = nil
-            end
+-- Manual only (the button in the Player tab). Not run on a timer.
+local function forceEnable(prompt)
+    if not prompt or not prompt:IsA("ProximityPrompt") then return end
+    promptList[prompt] = true
+    pcall(function()
+        prompt.Enabled             = true
+        prompt.HoldDuration        = 0
+        prompt.RequiresLineOfSight = false
+        if prompt.MaxActivationDistance < 25 then
+            prompt.MaxActivationDistance = 25
         end
-        task.wait(0.5)
-    end
-end)
+    end)
+end
 
 -- fire a prompt by name, wherever it lives (used by the light switch button)
 local function firePromptNamed(parentName)
@@ -516,7 +780,7 @@ local function firePromptNamed(parentName)
     for prompt in pairs(promptList) do
         local holder = prompt.Parent
         if holder and holder.Name == parentName then
-            makeInstant(prompt)
+            forceEnable(prompt)
             if typeof(fireproximityprompt) == "function" then
                 pcall(function() fireproximityprompt(prompt) end)
                 hit = hit + 1
@@ -1059,6 +1323,23 @@ local TaskParagraph = CleanTab:CreateParagraph({
     Content = "Loading...",
 })
 
+CleanTab:CreateToggle({
+    Name = "Quest Items Only",
+    CurrentValue = true,
+    Flag = "QuestOnly",
+    Callback = function(v)
+        questOnly = v
+        clearItemEsp()
+        runScan(true)
+        if itemEsp then refreshItemEsp() end
+    end,
+})
+
+CleanTab:CreateParagraph({
+    Title = "ESP Colours",
+    Content = "Green = mess to clean\nBlue = cleaning equipment\nYellow = task station (Sink, plants, windows, ...)\n\nQuest filter applies to green and blue only —\nstations always show.",
+})
+
 -- Player tab ---------------------------------------------------
 local PlayerTab = Window:CreateTab("Player", "user")
 
@@ -1113,7 +1394,7 @@ PlayerTab:CreateButton({
     Callback = function()
         local n = 0
         for _, d in ipairs(workspace:GetDescendants()) do
-            if d:IsA("ProximityPrompt") then makeInstant(d) n = n + 1 end
+            if d:IsA("ProximityPrompt") then forceEnable(d) n = n + 1 end
         end
         Rayfield:Notify({ Title = "Prompts", Content = "Re-enabled " .. n .. " prompts.", Duration = 3 })
     end,
@@ -1263,20 +1544,37 @@ task.spawn(function()
 
         -- counts come from the shared cache; refresh it only if no ESP is running
         if not (itemEsp or monsterEsp) then runScan() end
-        local nItems = #itemCache
+        local filtering = questFilterActive()
+        local nItems = 0
+        local done = questOnly and allTasksDone and allTasksDone()
+        for _, o in ipairs(itemCache) do
+            if done then break end
+            local shown
+            if not filtering then
+                shown = true
+            elseif itemCat[o] == "fixture" then
+                shown = (fixtureMatchesActiveTask(o) ~= false)
+            else
+                shown = isQuestTarget(o)
+            end
+            if shown then nItems = nItems + 1 end
+        end
         local ctxt = string.format("Item ESP: %s\nItems to clean: %d",
             itemEsp and "ON" or "OFF", nItems)
         pcall(function() CleanParagraph:Set({ Title = "Item ESP", Content = ctxt }) end)
 
         -- Task Tracker: active tasks (if exposed) + remaining items by type
         local ttxt = {}
-        local at = activeTasks()
-        if type(at) == "table" then
+        local taskSet, gotTasks, taskReadable = activeTaskSet()
+        if gotTasks then
             local names = {}
-            for k, v in pairs(at) do
-                names[#names + 1] = taskText(type(v) == "string" and v or k)
-            end
-            if #names > 0 then ttxt[#ttxt + 1] = "Active: " .. table.concat(names, ", ") end
+            for id in pairs(taskSet) do names[#names + 1] = taskText(id) end
+            table.sort(names)
+            ttxt[#ttxt + 1] = "Active: " .. table.concat(names, ", ")
+        elseif taskReadable then
+            ttxt[#ttxt + 1] = "All tasks complete — ESP cleared"
+        else
+            ttxt[#ttxt + 1] = "Active: (task list not readable — stations all shown)"
         end
         local rem = remainingItems()
         local parts = {}
