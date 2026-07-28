@@ -3847,9 +3847,12 @@ WindUI:Localization({
             ["SEC_AUTOEAT"]     = "Auto Eat",
             ["SEC_SETTINGS"]    = "Settings",
             ["SEC_APPEARANCE"]  = "Appearance",
-            ["DSC_PLANTHOW"]    = "Hold a sapling in your hotbar first. The game arms the placement ghost itself, and re-arms it after every plant, so this only presses place. Aim where you want it to go.",
+            ["DSC_PLANTHOW"]    = "It places the moment the game re-arms the ghost rather than waiting a fixed time, so it keeps up with hand planting. Aim where you want the sapling to land. Min Gap only exists to stay under the server rate limit - raise it if plants start getting dropped.",
             ["DSC_AUTOPLANT"]   = "Keep placing wherever you are aiming",
-            ["DSC_PLANTDELAY"]  = "Seconds between plants. Below about 1s the server starts throttling",
+            ["DSC_PLANTEQUIP"]  = "Pull the sapling out for you by pressing its hotbar slot",
+            ["DSC_PLANTSLOT"]   = "Which hotbar slot holds the sapling",
+            ["DSC_PLANTEQUIPNOW"] = "Press that hotbar slot now",
+            ["DSC_PLANTDELAY"]  = "Floor between placements. 0 is as fast as the ghost re-arms",
             ["DSC_PLANTSPREAD"] = "Step this far in a random direction after each plant. 0 stays put",
             ["DSC_PLANTROTATE"] = "Turn the sapling a step before each plant",
             ["DSC_PLANTONCE"]   = "Place one right now",
@@ -4104,9 +4107,12 @@ WindUI:Localization({
             ["SEC_AUTOEAT"]     = "กินอัตโนมัติ",
             ["SEC_SETTINGS"]    = "ตั้งค่า",
             ["SEC_APPEARANCE"]  = "รูปแบบ",
-            ["DSC_PLANTHOW"]    = "ถือ sapling ไว้ในช่องก่อนครับ เกมจะเตรียมเงาวางให้เอง และเตรียมใหม่ทุกครั้งหลังปลูก สคริปแค่กดวางให้ เล็งตรงไหนก็ลงตรงนั้น",
+            ["DSC_PLANTHOW"]    = "ปลูกทันทีที่เกมเตรียมเงาใหม่เสร็จ ไม่รอเวลาตายตัว จึงเร็วทันการปลูกมือ เล็งตรงไหนลงตรงนั้น ส่วน Min Gap มีไว้กันโดนเซิร์ฟเวอร์บล็อกเท่านั้น ถ้าปลูกแล้วหายให้เพิ่มค่านี้",
             ["DSC_AUTOPLANT"]   = "ปลูกไปเรื่อยๆ ตรงที่เล็งอยู่",
-            ["DSC_PLANTDELAY"]  = "เว้นกี่วินาทีต่อต้น ต่ำกว่า 1 วิเซิร์ฟเวอร์จะเริ่มบล็อก",
+            ["DSC_PLANTEQUIP"]  = "หยิบ sapling ออกมาให้เอง โดยกดช่อง hotbar",
+            ["DSC_PLANTSLOT"]   = "sapling อยู่ช่องไหน",
+            ["DSC_PLANTEQUIPNOW"] = "กดช่องนั้นตอนนี้",
+            ["DSC_PLANTDELAY"]  = "เว้นขั้นต่ำระหว่างต้น 0 = เร็วเท่าที่เงาพร้อม",
             ["DSC_PLANTSPREAD"] = "ขยับสุ่มทิศไกลเท่านี้หลังปลูกแต่ละต้น 0 = ยืนอยู่กับที่",
             ["DSC_PLANTROTATE"] = "หมุนต้นกล้าก่อนปลูกแต่ละครั้ง",
             ["DSC_PLANTONCE"]   = "ปลูกหนึ่งต้นตอนนี้",
@@ -5330,33 +5336,45 @@ FarmTab:Slider({
 -- ═══════════════════════════════════════════════════
 --  AUTO PLANT
 --
---  Placing goes through LocalPlacements, whose API is:
+--  Placing goes through LocalPlacements:
 --      Start(payload)  Stop()  IsActive()  TryPlace()
 --      RotateStep()    ToggleSnap()
---  The payload the game builds is
---      { ItemKey, RawKey, ItemConfig, InvIndex, HotbarIndex }
---  and it is serialised into a buffer before it reaches
---  NetRayRemotes.placement_service, so it cannot be forged by hand.
+--  The payload is serialised into a buffer before it reaches
+--  NetRayRemotes.placement_service, so it cannot be forged. It does not
+--  need to be: holding a sapling makes the game call Start itself, and
+--  it calls Start again about 0.1s after every successful placement.
 --
---  It does not need to be. When you hold a sapling the game calls Start
---  itself, and it calls Start AGAIN about 0.1s after every successful
---  placement. So all this has to do is wait for the ghost to be live and
---  call TryPlace, at a pace the server will accept.
+--  SPEED
+--  The first version slept for a fixed delay after each plant, which
+--  wasted most of that time doing nothing - the ghost was already armed.
+--  Now it watches IsActive() and places the instant the ghost comes
+--  back, with only a small floor to stay under the server's rate limit.
 --
---  That pace matters: the log was full of
---      [NetRay ClientEvent] FireServer throttled - too many outgoing
---  so planting flat out simply gets dropped.
+--  EQUIPPING
+--  Selecting a hotbar slot is a keypress in this game (UserInput binds
+--  KeyCode.One and friends), and the slots live at
+--      PlayerGui.HUD_Screen.Hotbar.HotbarSlotNNN
+--  with a HotbarIndex attribute. So the sapling is equipped the same way
+--  a person would rather than by faking inventory state.
 -- ═══════════════════════════════════════════════════
 local Plant = {
     on        = false,
-    delay     = 1.0,     -- seconds between attempts
+    minGap    = 0.25,    -- floor between placements
     spread    = 0,       -- studs to step between plants, 0 = stand still
-    rotate    = false,   -- vary the angle so rows do not look stamped
+    rotate    = false,
+    autoEquip = true,
+    slot      = 1,       -- hotbar slot holding the sapling
     placed    = 0,
     fails     = 0,
-    lastAt    = 0,
     module    = nil,
     status    = "idle",
+    lastEquip = 0,
+}
+
+local HOTBAR_KEYS = {
+    Enum.KeyCode.One,   Enum.KeyCode.Two,   Enum.KeyCode.Three,
+    Enum.KeyCode.Four,  Enum.KeyCode.Five,  Enum.KeyCode.Six,
+    Enum.KeyCode.Seven, Enum.KeyCode.Eight, Enum.KeyCode.Nine,
 }
 
 function Plant.getModule()
@@ -5378,7 +5396,47 @@ function Plant.isActive()
     return ok and active == true
 end
 
--- step sideways so saplings do not pile onto one spot
+-- press the hotbar slot, the way a player does
+function Plant.equip()
+    if os.clock() - Plant.lastEquip < 0.5 then return end
+    Plant.lastEquip = os.clock()
+
+    local slot = math.clamp(math.floor(Plant.slot), 1, 9)
+
+    -- 1) keyboard, which is what the game actually listens for
+    local vim = nil
+    pcall(function() vim = game:GetService("VirtualInputManager") end)
+    if vim then
+        local key = HOTBAR_KEYS[slot]
+        local ok = pcall(function()
+            vim:SendKeyEvent(true, key, false, game)
+            task.wait(0.03)
+            vim:SendKeyEvent(false, key, false, game)
+        end)
+        if ok then return true end
+    end
+
+    -- 2) the slot button itself
+    local ok2 = pcall(function()
+        local gui = LocalPlayer:FindFirstChild("PlayerGui")
+        local hud = gui and gui:FindFirstChild("HUD_Screen")
+        local bar = hud and hud:FindFirstChild("Hotbar")
+        if not bar then return end
+        for _, c in ipairs(bar:GetChildren()) do
+            if c:GetAttribute("HotbarIndex") == slot then
+                if typeof(firesignal) == "function" then
+                    firesignal(c.InputBegan, {
+                        UserInputType = Enum.UserInputType.MouseButton1,
+                        UserInputState = Enum.UserInputState.Begin,
+                    })
+                end
+                break
+            end
+        end
+    end)
+    return ok2
+end
+
 function Plant.step()
     if Plant.spread <= 0 then return end
     local c = LocalPlayer.Character
@@ -5396,7 +5454,12 @@ function Plant.once()
         return false
     end
     if not Plant.isActive() then
-        Plant.status = "hold a sapling in your hotbar"
+        if Plant.autoEquip then
+            Plant.equip()
+            Plant.status = "equipping slot " .. tostring(Plant.slot)
+        else
+            Plant.status = "hold a sapling in your hotbar"
+        end
         return false
     end
 
@@ -5412,21 +5475,25 @@ function Plant.once()
         Plant.fails = Plant.fails + 1
         Plant.status = "TryPlace refused"
     end
-    Plant.lastAt = os.clock()
     return ok
 end
 
+-- Event driven: place the moment the ghost is armed again, instead of
+-- sleeping through the time the game has already finished re-arming.
 task.spawn(function()
     while true do
         if not Plant.on then
             if Plant.status ~= "idle" then Plant.status = "idle" end
-            task.wait(0.4)
+            task.wait(0.3)
         else
-            Plant.once()
-            -- the game re-arms the ghost roughly 0.1s later, and the
-            -- server throttles anything faster than about one a second
-            task.wait(math.max(Plant.delay, 0.35))
-            Plant.step()
+            if Plant.isActive() then
+                Plant.once()
+                Plant.step()
+                task.wait(Plant.minGap)
+            else
+                if Plant.autoEquip then Plant.equip() end
+                task.wait(0.06)      -- poll fast, the ghost returns quickly
+            end
         end
     end
 end)
@@ -5435,12 +5502,27 @@ end)
 --  TAB: AUTO PLANT
 -- ────────────────────────────────────────────────
 local PlantTab = Window:Tab({ Title = "Auto Plant", Icon = "sprout", Locked = false })
-PlantTab:Section({ Title = "Auto Plant" })
 
-PlantTab:Paragraph({
-    Title = "How to use",
-    Desc  = "loc:DSC_PLANTHOW",
+PlantTab:Section({ Title = "Status" })
+
+local PlantStatus = PlantTab:Paragraph({
+    Title = "Planting",
+    Desc  = "idle",
 })
+
+task.spawn(function()
+    while true do
+        pcall(function()
+            PlantStatus:SetDesc(("planted: %d   failed: %d\nghost: %s\n%s")
+                :format(Plant.placed, Plant.fails,
+                        Plant.isActive() and "ready" or "not armed",
+                        Plant.status))
+        end)
+        task.wait(0.4)
+    end
+end)
+
+PlantTab:Section({ Title = "Auto Plant" })
 
 local AutoPlantToggle = PlantTab:Toggle({
     Title    = "Auto Plant",
@@ -5455,13 +5537,32 @@ local AutoPlantToggle = PlantTab:Toggle({
     end,
 })
 
+local PlantEquipToggle = PlantTab:Toggle({
+    Title    = "Auto Equip",
+    Desc     = "loc:DSC_PLANTEQUIP",
+    Flag     = "PlantEquip",
+    Icon     = "hand",
+    Type     = "Checkbox",
+    Value    = true,
+    Callback = function(v) Plant.autoEquip = v end,
+})
+
+local PlantSlotSlider = PlantTab:Slider({
+    Title = "Hotbar Slot",
+    Desc  = "loc:DSC_PLANTSLOT",
+    Flag  = "PlantSlot",
+    Step  = 1,
+    Value = { Min = 1, Max = 9, Default = 1 },
+    Callback = function(v) Plant.slot = tonumber(v) or 1 end,
+})
+
 local PlantDelaySlider = PlantTab:Slider({
-    Title = "Plant Delay",
+    Title = "Min Gap",
     Desc  = "loc:DSC_PLANTDELAY",
     Flag  = "PlantDelay",
     Step  = 0.05,
-    Value = { Min = 0.35, Max = 5, Default = 1 },
-    Callback = function(v) Plant.delay = tonumber(v) or 1 end,
+    Value = { Min = 0, Max = 3, Default = 0.25 },
+    Callback = function(v) Plant.minGap = tonumber(v) or 0.25 end,
 })
 
 local PlantSpreadSlider = PlantTab:Slider({
@@ -5486,28 +5587,21 @@ local PlantRotateToggle = PlantTab:Toggle({
 PlantTab:Button({
     Title = "Plant Once",
     Desc  = "loc:DSC_PLANTONCE",
-    Icon  = "hand",
+    Icon  = "sprout",
     Callback = function() task.spawn(Plant.once) end,
 })
 
-PlantTab:Section({ Title = "Status" })
-
-local PlantStatus = PlantTab:Paragraph({
-    Title = "Planting",
-    Desc  = "idle",
+PlantTab:Button({
+    Title = "Equip Slot",
+    Desc  = "loc:DSC_PLANTEQUIPNOW",
+    Icon  = "hand",
+    Callback = function() task.spawn(Plant.equip) end,
 })
 
-task.spawn(function()
-    while true do
-        pcall(function()
-            PlantStatus:SetDesc(("planted: %d   failed: %d\nghost: %s\n%s")
-                :format(Plant.placed, Plant.fails,
-                        Plant.isActive() and "ready" or "not armed",
-                        Plant.status))
-        end)
-        task.wait(0.5)
-    end
-end)
+PlantTab:Paragraph({
+    Title = "How it works",
+    Desc  = "loc:DSC_PLANTHOW",
+})
 
 -- ────────────────────────────────────────────────
 --  TAB: AUTO ITEMS
@@ -6177,6 +6271,8 @@ myConfig:Register("OpSwingsPerTick",   OpSwingsSlider)
 myConfig:Register("OpMaxTargets",      OpMaxTargetsSlider)
 myConfig:Register("AutoPlant",         AutoPlantToggle)
 myConfig:Register("PlantDelay",        PlantDelaySlider)
+myConfig:Register("PlantEquip",        PlantEquipToggle)
+myConfig:Register("PlantSlot",         PlantSlotSlider)
 myConfig:Register("PlantSpread",       PlantSpreadSlider)
 myConfig:Register("PlantRotate",       PlantRotateToggle)
 myConfig:Register("AutoFarm",          AutoFarmToggle)
