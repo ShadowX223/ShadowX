@@ -1,0 +1,2299 @@
+-- ═══════════════════════════════════════════════════
+--  Night at Infirmary — Shadow X Hub
+--  Auto Join
+--
+--  PARTY REMOTES (from rspy)
+--    ReplicatedStorage.Remotes.Party.CreateParty:FireServer({
+--        partySize = n, uuid = "{...}", partyNight = n })
+--    ReplicatedStorage.Remotes.Party.LeaveParty:FireServer(uuid)
+--
+--  ZONES / FLOW
+--  Lobby zones sit in workspace (LobbyZone.Zone + TouchInterest).
+--  The game wants you to touch a zone -> the party UI pops
+--  (PromptPartyGuiOnClient) -> then the party is created.
+--  Auto Create mirrors that: tween to a random zone, stand in it,
+--  wait for the prompt, then fire CreateParty.
+--
+--  UUID (verified from PartyController): the SERVER hands the uuid to the
+--  client via PromptPartyGuiOnClient(uuid, isCreator) when the zone touch
+--  registers. CreateParty must echo that uuid back. isCreator == false
+--  means the touch joined an existing party instead - nothing to create.
+--  partyNight is 1..3, partySize over 4 needs the Extra Lobby Size pass.
+--
+--  TWO PLACES, ONE SCRIPT
+--    101610294550592 = Lobby      -> Lobby / Auto Join tabs
+--    105267928568989 = Infirmary  -> Infirmary tab (patients)
+--  Tabs are built for whichever place you are in.
+-- ═══════════════════════════════════════════════════
+
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+
+-- ═══════════════════════════════════════════════════
+--  LOADING SPLASH
+--  WindUI is downloaded over HTTP and that takes a while in-game, so put
+--  something on screen FIRST using plain instances - no library needed.
+-- ═══════════════════════════════════════════════════
+local splashGui, splashLabel
+do
+    local ok = pcall(function()
+        local parent = (typeof(gethui) == "function" and gethui())
+            or Players.LocalPlayer:FindFirstChild("PlayerGui")
+        if not parent then return end
+
+        splashGui = Instance.new("ScreenGui")
+        splashGui.Name = "SXH_Loading"
+        splashGui.ResetOnSpawn = false
+        splashGui.IgnoreGuiInset = true
+        splashGui.DisplayOrder = 9999
+        splashGui.Parent = parent
+
+        local frame = Instance.new("Frame")
+        frame.Size = UDim2.new(0, 300, 0, 64)
+        frame.Position = UDim2.new(0.5, -150, 0, 24)
+        frame.BackgroundColor3 = Color3.fromHex("#031638")
+        frame.BorderSizePixel = 0
+        frame.Parent = splashGui
+        Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 12)
+        local stroke = Instance.new("UIStroke", frame)
+        stroke.Color = Color3.fromHex("#016fec")
+        stroke.Thickness = 2
+
+        splashLabel = Instance.new("TextLabel")
+        splashLabel.Size = UDim2.fromScale(1, 1)
+        splashLabel.BackgroundTransparency = 1
+        splashLabel.Font = Enum.Font.GothamMedium
+        splashLabel.TextSize = 15
+        splashLabel.TextColor3 = Color3.new(1, 1, 1)
+        splashLabel.Text = "Shadow X Hub\nloading..."
+        splashLabel.Parent = frame
+
+        -- little animated dots so it never looks frozen
+        task.spawn(function()
+            local n = 0
+            while splashLabel and splashLabel.Parent do
+                n = (n % 3) + 1
+                splashLabel.Text = "Shadow X Hub\nloading" .. string.rep(".", n)
+                task.wait(0.4)
+            end
+        end)
+    end)
+    if not ok then splashGui = nil end
+end
+
+local function setSplash(text)
+    if splashLabel and splashLabel.Parent then
+        pcall(function() splashLabel.Text = "Shadow X Hub\n" .. text end)
+    end
+end
+
+local function killSplash()
+    if splashGui then
+        pcall(function() splashGui:Destroy() end)
+        splashGui, splashLabel = nil, nil
+    end
+end
+local HttpService       = game:GetService("HttpService")
+local VirtualUser       = game:GetService("VirtualUser")
+local TweenService      = game:GetService("TweenService")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ═══════════════════════════════════════════════════
+--  STATE
+-- ═══════════════════════════════════════════════════
+local autoCreate  = false
+local partySize   = 1
+local partyNight  = 1
+local createDelay = 5      -- s between attempts while auto create is on
+local lastUuid    = nil    -- remembered for Leave Party
+local antiAfk     = false
+
+local PLACE_LOBBY     = 101610294550592
+local PLACE_INFIRMARY = 105267928568989
+local inLobbyPlace     = (game.PlaceId == PLACE_LOBBY)
+local inInfirmaryPlace = (game.PlaceId == PLACE_INFIRMARY)
+
+-- infirmary
+local autoDecide   = false
+local decideDelay  = 1.0
+local autoScan     = false
+local scansLeft    = nil
+
+local currentUuid   = nil    -- form uuid of the patient at the door
+local currentName   = nil
+local scanTruth     = nil    -- true = anomaly, per the scanner
+local scanTruthFor  = nil    -- which uuid scanTruth belongs to
+local lastDecided   = nil
+local ESP_TAG       = "SXH_PatientESP"
+local patientEsp    = false
+local showLog       = true
+local logGui, logRows, logHeader, logFooter = nil, nil, nil, nil
+local espHighlight  = nil
+local espTags       = {}     -- [model] = BillboardGui
+local attrSeen      = {}     -- attribute name -> true (for the log)
+local tellSeen      = {}     -- [patient model] = tell name (anomaly proof)
+local tellForUuid   = nil    -- tell that belongs to the current patient
+local tellName      = nil
+local scannerWarned = false
+local autoScanOnForm = false
+local registerTeleport = true
+local nvActive      = false
+local nvSawSomething = false
+local notifyVerdict = true
+local strictMode    = true   -- unknown attribute = anomaly (fail-safe)
+local unknownAction = "Skip (do nothing)"
+local autoDesk      = false
+local deskOffset    = 4
+local lastObjective = nil
+local autoRegister  = false
+local tweenSpeed  = 60
+local promptSeen  = 0      -- os.clock() when the party UI last popped
+local promptUuid  = nil    -- uuid the SERVER handed us for the zone
+local promptJoined = false -- true = the touch joined an existing party
+local inParty     = false
+
+-- ═══════════════════════════════════════════════════
+--  CHARACTER
+-- ═══════════════════════════════════════════════════
+local function getChar()
+    local c = LocalPlayer.Character
+    return (c and c.Parent) and c or nil
+end
+
+local function getRoot()
+    local c = getChar()
+    return c and (c:FindFirstChild("HumanoidRootPart")
+        or c:FindFirstChildWhichIsA("BasePart"))
+end
+
+-- ═══════════════════════════════════════════════════
+--  REMOTES
+-- ═══════════════════════════════════════════════════
+local function partyRemote(name)
+    local rem = ReplicatedStorage:FindFirstChild("Remotes")
+    local party = rem and rem:FindFirstChild("Party")
+    return party and party:FindFirstChild(name)
+end
+
+-- ═══════════════════════════════════════════════════
+--  ZONES — any workspace child that contains a "Zone" part
+-- ═══════════════════════════════════════════════════
+local function listZoneParts()
+    local out = {}
+    for _, c in ipairs(workspace:GetChildren()) do
+        local z = c:FindFirstChild("Zone")
+        if z then
+            if not z:IsA("BasePart") then
+                z = z:FindFirstChildWhichIsA("BasePart", true)
+            end
+            if z then out[#out + 1] = z end
+        end
+    end
+    return out
+end
+
+local function randomZonePart()
+    local zones = listZoneParts()
+    if #zones == 0 then return nil end
+    return zones[math.random(#zones)]
+end
+
+-- ═══════════════════════════════════════════════════
+--  TOUCH — three fallbacks because some executors reject
+--  UnionOperation as arg #1 ("BasePart expected, got Instance")
+--    1) firetouchinterest(zone, hrp)
+--    2) swapped: firetouchinterest(hrp, zone)
+--    3) physical: TP onto the zone for a moment, then back
+-- ═══════════════════════════════════════════════════
+local function touchZone(zonePart)
+    local hrp = getRoot()
+    if not hrp or not zonePart then return false end
+
+    if typeof(firetouchinterest) == "function" then
+        local ok = pcall(function()
+            firetouchinterest(zonePart, hrp, 1)
+            task.wait()
+            firetouchinterest(zonePart, hrp, 0)
+        end)
+        if ok then return true end
+
+        ok = pcall(function()
+            firetouchinterest(hrp, zonePart, 1)
+            task.wait()
+            firetouchinterest(hrp, zonePart, 0)
+        end)
+        if ok then return true end
+    end
+
+    -- physical touch always works (stay in the zone; the game UI needs us here)
+    local ok2 = pcall(function()
+        hrp.CFrame = zonePart.CFrame + Vector3.new(0, 3, 0)
+    end)
+    return ok2
+end
+
+-- ═══════════════════════════════════════════════════
+--  TWEEN — walk-like glide to the zone and STAY there
+-- ═══════════════════════════════════════════════════
+local function tweenToZone(zonePart)
+    local root = getRoot()
+    if not root or not zonePart then return false end
+    local dest = zonePart.Position + Vector3.new(0, 4, 0)
+    local dist = (dest - root.Position).Magnitude
+    if dist < 4 then return true end
+    local t = math.clamp(dist / tweenSpeed, 0.1, 20)
+    local ok = pcall(function()
+        local tw = TweenService:Create(
+            root,
+            TweenInfo.new(t, Enum.EasingStyle.Linear),
+            { CFrame = CFrame.new(dest) }
+        )
+        tw:Play()
+        tw.Completed:Wait()
+    end)
+    return ok
+end
+
+-- the game pops the party UI after the zone touch registers.
+-- args (from PartyController): (uuid, isCreator)
+--   uuid      = the party id the server created for this zone
+--   isCreator = false -> we just JOINED an existing party at that zone
+task.spawn(function()
+    local prompt = partyRemote("PromptPartyGuiOnClient")
+    if prompt then
+        prompt.OnClientEvent:Connect(function(uuid, isCreator)
+            promptSeen   = os.clock()
+            promptUuid   = uuid
+            promptJoined = (isCreator == false)
+        end)
+    end
+    local reset = partyRemote("ResetPartyOnClient")
+    if reset then
+        reset.OnClientEvent:Connect(function()
+            inParty  = false
+            lastUuid = nil
+        end)
+    end
+end)
+
+-- when the player leaves through the GAME's own Leave/Close buttons the
+-- game fires LeaveParty itself and resets only its local state - no
+-- ResetPartyOnClient comes back. Watch the remote so we notice too and
+-- auto create can go make a new party.
+do
+    local canHook = typeof(hookmetamethod) == "function"
+        and typeof(getnamecallmethod) == "function"
+    if canHook then
+        local oldNamecall
+        oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+            if getnamecallmethod() == "FireServer"
+                and typeof(self) == "Instance"
+                and self.Name == "LeaveParty" then
+                inParty  = false
+                lastUuid = nil
+            end
+            return oldNamecall(self, ...)
+        end)
+    end
+end
+
+-- game UI pieces (so the game's Leave button works after we create)
+local function partyGuiParts()
+    local gui = LocalPlayer:FindFirstChild("PlayerGui")
+    local party = gui and gui:FindFirstChild("Party")
+    local cf = party and party:FindFirstChild("ConstraintFrame")
+    local pf = cf and cf:FindFirstChild("PartyFrame")
+    local leave = cf and cf:FindFirstChild("Leave")
+    return pf, leave
+end
+
+-- ═══════════════════════════════════════════════════
+--  PARTY ACTIONS
+-- ═══════════════════════════════════════════════════
+local function createParty()
+    if inParty then return true end
+    local remote = partyRemote("CreateParty")
+    if not remote then
+        warn("[NightInfirmary] CreateParty remote not found")
+        return false
+    end
+
+    -- 1) tween to a random zone and stand in it
+    local zone = randomZonePart()
+    if not zone then return false end
+    local started = os.clock()
+    tweenToZone(zone)
+
+    -- 2) nudge the touch too, in case standing alone did not register
+    touchZone(zone)
+
+    -- 3) wait for the server to hand us the party uuid (up to 4s)
+    local deadline = os.clock() + 4
+    while os.clock() < deadline and promptSeen < started do
+        task.wait(0.1)
+    end
+    if promptSeen < started or not promptUuid then
+        return false   -- touch never registered; retry next cycle
+    end
+
+    -- the touch joined an existing party at that zone: done, nothing to create
+    if promptJoined then
+        inParty  = true
+        lastUuid = promptUuid
+        return true
+    end
+
+    -- 4) echo the server's uuid back with our settings
+    local ok = pcall(function()
+        remote:FireServer({
+            partySize  = partySize,
+            uuid       = promptUuid,
+            partyNight = partyNight,
+        })
+    end)
+    if ok then
+        inParty  = true
+        lastUuid = promptUuid
+        -- mirror the game's Create button: hide the creation UI, show Leave,
+        -- so leaving through the game UI keeps working
+        pcall(function()
+            local pf, leave = partyGuiParts()
+            if pf then pf.Visible = false end
+            if leave then leave.Visible = true end
+        end)
+    end
+    return ok
+end
+
+local function leaveParty()
+    local remote = partyRemote("LeaveParty")
+    if not remote or not lastUuid then return false end
+    local ok = pcall(function() remote:FireServer(lastUuid) end)
+    if ok then
+        lastUuid = nil
+        inParty  = false
+    end
+    return ok
+end
+
+-- ═══════════════════════════════════════════════════
+--  INFIRMARY — patients
+--
+--  Remotes (verified in CheckInFormController / AnomalyScannerController):
+--    Remotes.RegisterForm.RegisterFormInfo    (uuid, pos, name, age, injury)
+--    Remotes.RegisterForm.RegisterFormDecided (uuid, letIn)   -> FireServer
+--    Remotes.Patient.GetCurrentPatientInstance                -> InvokeServer
+--    Remotes.Tools.AnomalyScannerResult       (isAnomaly, scansLeft)
+--    Remotes.Tools.AnomalyScannerExhausted
+--
+--  TWO WAYS TO TELL AN ANOMALY
+--   1. SCANNER  - the server literally sends isAnomaly to the client.
+--                 100% correct, but limited by scan charges.
+--   0. ANOMALY TELL - Remotes.AnomalyTell.TriggerTell fires ONLY for
+--                 anomalies and hands over the patient model. Free and
+--                 conclusive, but it only fires when the tell plays.
+--   1a. TEMP GUN - Remotes.Tools.TemperatureGunResult. Unlimited uses.
+--   1b. VITALS   - Info.Enums.AnomalyMarkers pins the normal bands:
+--                 Heartbeat 45-100, Temperature 36-38. Anything outside
+--                 is an anomaly by the game's own numbers.
+--   2. ATTRIBUTES - free and unlimited, catches every anomaly that carries
+--                 a marker. But some anomalies carry NOTHING (confirmed:
+--                 Tanner Morris), so attributes can only ever prove guilt,
+--                 never innocence. A clean model returns "unknown".
+-- ═══════════════════════════════════════════════════
+local function remoteIn(folder, name)
+    local r = ReplicatedStorage:FindFirstChild("Remotes")
+    local f = r and r:FindFirstChild(folder)
+    return f and f:FindFirstChild(name)
+end
+
+-- attributes the game itself treats as "not a normal person"
+-- ═══════════════════════════════════════════════════
+--  ANOMALY ATTRIBUTES
+--
+--  LESSON FROM THE LOG: a whitelist of anomaly attributes is unsafe.
+--  PhysicalManifestation and FloatingPatient were not on the list, so
+--  Sergio Rangel walked straight in and cost sanity.
+--
+--  So the logic is INVERTED now. Only attributes proven to appear on
+--  ordinary patients count as safe. Anything else is treated as an
+--  anomaly marker. Being wrong now means turning away a real person,
+--  which costs far less than admitting a monster.
+-- ═══════════════════════════════════════════════════
+
+-- confirmed anomaly markers
+local ANOMALY_ATTRS = {
+    FormInvisible         = true,   -- confirmed: Russell Craig
+    HeadBackwards         = true,   -- confirmed: Pedro Lindsey
+    PhysicalManifestation = true,   -- confirmed: Sergio Rangel (the miss)
+    FloatingPatient       = true,   -- confirmed: Russell Craig
+    TwitchHead            = true,   -- CheckInFormController
+    -- from Controllers.AnomalyTell.Modules: each module bails unless the
+    -- patient carries its own attribute, so every one is an anomaly flag
+    FormDance             = true,   -- FormDance module
+    FormWave              = true,   -- FormWave module
+    HeadSpinForm          = true,   -- HeadSpinForm module
+    SlamDesk              = true,   -- confirmed: 2SkaterGirl
+    Crucified             = true,   -- set when banished with a crucifix,
+                                    -- and only anomalies get crucified
+}
+
+-- ═══════════════════════════════════════════════════
+--  VITALS  (Info.Enums.AnomalyMarkers)
+--  getVitalValue rolls inside these exact ranges:
+--    Heartbeat    normal 45..100   anomaly 0  or 350..500
+--    Temperature  normal 36..38    anomaly -50..0 or 70..100
+--  So a reading outside the normal band is proof, not a guess.
+-- ═══════════════════════════════════════════════════
+local VITAL_NORMAL = {
+    Heartbeat   = { min = 45, max = 100 },
+    Temperature = { min = 36, max = 38  },
+}
+
+-- ═══════════════════════════════════════════════════
+--  CHECK SHEET
+--  One row per test. Each is "?" until the game gives us a reading.
+--  This is a helper, not an oracle: it shows what is known and lets you
+--  make the call. Nothing here is guessed.
+-- ═══════════════════════════════════════════════════
+local checks = {
+    verdict     = { state = "?", note = "waiting" },
+    heartbeat   = { state = "?", note = "monitor not connected" },
+    temperature = { state = "?", note = "not measured" },
+    nightvision = { state = "?", note = "not used" },
+}
+
+local function resetChecks()
+    checks.verdict     = { state = "?", note = "waiting" }
+    checks.heartbeat   = { state = "?", note = "monitor not connected" }
+    checks.temperature = { state = "?", note = "not measured" }
+    checks.nightvision = { state = "?", note = "not used" }
+end
+
+-- attributes proven harmless on ordinary patients. THIS is the list that
+-- decides safety now: everything outside it is suspicious.
+local NEUTRAL_ATTRS = {
+    OriginalTransparency = true,
+    BaseNeckC0           = true,
+    PatientState         = true,   -- "PatientRegistering" etc, just a step
+    Voice                = true,   -- "M" / "F"
+    VoiceId              = true,   -- voice pack number
+    TwitchHeadC0         = true,   -- rig data, not the TwitchHead flag
+    -- TTSVoiceEmitter settings: every patient has these, they are the
+    -- text to speech voice. Treating them as markers turned away an
+    -- entire night of real people.
+    Pitch                = true,
+    Volume               = true,
+    Speed                = true,
+}
+
+-- descendants that are pure machinery: never read markers off them
+local SKIP_DESCENDANTS = {
+    TTSVoiceEmitter = true,
+}
+
+-- reads a vital off the patient if the game exposes it
+-- Vitals never appear as attributes - a whole night of logs had none.
+-- They arrive through tool remotes instead: Temperature Gun sends
+-- TemperatureGunResult. These hold the last reading for this patient.
+local vitalReading = {}   -- key -> number
+local vitalForUuid = nil
+
+local function readVital(model, key)
+    if vitalForUuid == currentUuid and vitalReading[key] ~= nil then
+        return vitalReading[key]
+    end
+    if not model then return nil end
+    local ok, v = pcall(function() return model:GetAttribute(key) end)
+    if ok and type(v) == "number" then return v end
+    local child = model:FindFirstChild(key)
+    if child and child:IsA("ValueBase") then
+        local ok2, v2 = pcall(function() return child.Value end)
+        if ok2 and type(v2) == "number" then return v2 end
+    end
+    return nil
+end
+
+-- returns isAnomaly (true/nil), reason
+local function anomalyByVitals(model)
+    if not model then return nil, "no model" end
+    local notes = {}
+    for key, band in pairs(VITAL_NORMAL) do
+        local v = readVital(model, key)
+        if v ~= nil then
+            if v < band.min or v > band.max then
+                return true, ("%s=%s outside %s-%s"):format(key, tostring(v),
+                    tostring(band.min), tostring(band.max))
+            end
+            notes[#notes + 1] = ("%s=%s ok"):format(key, tostring(v))
+        end
+    end
+    if #notes > 0 then
+        return nil, table.concat(notes, ", ")
+    end
+    return nil, "no vitals visible"
+end
+
+-- readable vitals string for the HUD
+local function vitalsText(model)
+    local parts = {}
+    for _, key in ipairs({ "Heartbeat", "Temperature" }) do
+        local v = readVital(model, key)
+        if v ~= nil then
+            local band = VITAL_NORMAL[key]
+            local bad = (v < band.min or v > band.max)
+            parts[#parts + 1] = ("%s %s%s"):format(key, tostring(v), bad and " !" or "")
+        end
+    end
+    if #parts == 0 then return nil end
+    return table.concat(parts, "  ")
+end
+
+local function currentPatient()
+    local rf = remoteIn("Patient", "GetCurrentPatientInstance")
+    if not rf then return nil end
+    local ok, model = pcall(function() return rf:InvokeServer() end)
+    if ok and typeof(model) == "Instance" then return model end
+    return nil
+end
+
+-- returns  isAnomaly (bool or nil = unknown),  reason (string)
+--
+--  HARD LESSON: Tanner Morris had NO attributes at all and was still an
+--  anomaly. So "no markers" does NOT mean human - it means we do not know.
+--  This function may return true (found a marker) or nil (no idea).
+--  It never returns false, because absence of evidence is not evidence.
+local function anomalyByAttributes(model)
+    if not model then return nil, "no patient model" end
+
+    local known, unknown = {}, {}
+
+    -- model level: this is where real markers live, so an unfamiliar
+    -- attribute here is worth suspecting
+    for k, v in pairs(model:GetAttributes()) do
+        if ANOMALY_ATTRS[k] then
+            if v ~= false and v ~= nil then known[#known + 1] = k end
+        elseif not NEUTRAL_ATTRS[k] then
+            unknown[#unknown + 1] = ("%s=%s"):format(k, tostring(v))
+            if not attrSeen[k] then
+                attrSeen[k] = true
+                warn(("[NightInfirmary] NEW model attribute: %s = %s "
+                    .. "(send me this)"):format(k, tostring(v)))
+            end
+        end
+    end
+
+    -- descendants: KNOWN markers only. Parts carry piles of ordinary
+    -- metadata (TTSVoiceEmitter Pitch/Volume/Speed, rig data, ...) and
+    -- treating any of it as a marker makes the script useless.
+    local checked = 0
+    for _, d in ipairs(model:GetDescendants()) do
+        checked = checked + 1
+        if checked > 400 then break end
+        if not SKIP_DESCENDANTS[d.Name] then
+            for k, v in pairs(d:GetAttributes()) do
+                if ANOMALY_ATTRS[k] and v ~= false and v ~= nil then
+                    known[#known + 1] = d.Name .. "." .. k
+                end
+            end
+        end
+    end
+
+    if #known > 0 then
+        return true, table.concat(known, ", ")
+    end
+    if strictMode and #unknown > 0 then
+        return true, "unknown model marker: " .. table.concat(unknown, ", ")
+    end
+    if #unknown > 0 then
+        return nil, "unknown model marker (strict off): " .. table.concat(unknown, ", ")
+    end
+
+    -- clean: could be a real person, could be an anomaly with no marker
+    -- at all (confirmed: Tanner Morris). Only a scan or a tell settles it.
+    return nil, "no markers - attributes cannot decide this one"
+end
+
+-- ═══════════════════════════════════════════════════
+--  LOG HUD
+--  A small draggable panel of its own, so the readings stay on screen
+--  while the hub window is closed. Toggled from the Infirmary tab.
+-- ═══════════════════════════════════════════════════
+local LOG_ORDER = {
+    { key = "verdict",     label = "Verdict"     },
+    { key = "heartbeat",   label = "Heartbeat"   },
+    { key = "temperature", label = "Temperature" },
+    { key = "nightvision", label = "NightVision" },
+}
+
+local COL_OK      = Color3.fromRGB(80, 220, 120)
+local COL_BAD     = Color3.fromRGB(255, 70, 70)
+local COL_UNKNOWN = Color3.fromRGB(255, 205, 70)
+local COL_DIM     = Color3.fromRGB(170, 180, 200)
+
+local function stateColor(state)
+    if state == "normal" or state == "HUMAN" then return COL_OK end
+    if state == "ABNORMAL" or state == "ANOMALY" then return COL_BAD end
+    return COL_UNKNOWN
+end
+
+local function destroyLogGui()
+    if logGui then
+        pcall(function() logGui:Destroy() end)
+    end
+    logGui, logRows, logHeader, logFooter = nil, nil, nil, nil
+end
+
+local function buildLogGui()
+    destroyLogGui()
+
+    local parent = (typeof(gethui) == "function" and gethui())
+        or LocalPlayer:FindFirstChild("PlayerGui")
+    if not parent then return end
+
+    logGui = Instance.new("ScreenGui")
+    logGui.Name = "SXH_PatientLog"
+    logGui.ResetOnSpawn = false
+    logGui.IgnoreGuiInset = true
+    logGui.DisplayOrder = 500
+    logGui.Parent = parent
+
+    local frame = Instance.new("Frame")
+    frame.Name = "Panel"
+    frame.Size = UDim2.new(0, 300, 0, 176)
+    frame.Position = UDim2.new(0, 24, 0.5, -88)
+    frame.BackgroundColor3 = Color3.fromHex("#031638")
+    frame.BackgroundTransparency = 0.08
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Draggable = true          -- old API, still the simplest drag
+    frame.Parent = logGui
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+    local stroke = Instance.new("UIStroke", frame)
+    stroke.Color = Color3.fromHex("#016fec")
+    stroke.Thickness = 1.5
+    stroke.Transparency = 0.25
+
+    -- title bar
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -16, 0, 22)
+    title.Position = UDim2.new(0, 10, 0, 6)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 14
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.TextColor3 = Color3.fromRGB(235, 240, 255)
+    title.Text = "PATIENT LOG"
+    title.Parent = frame
+
+    local close = Instance.new("TextButton")
+    close.Size = UDim2.new(0, 22, 0, 22)
+    close.Position = UDim2.new(1, -28, 0, 6)
+    close.BackgroundTransparency = 1
+    close.Font = Enum.Font.GothamBold
+    close.TextSize = 16
+    close.TextColor3 = COL_DIM
+    close.Text = "X"
+    close.Parent = frame
+    close.MouseButton1Click:Connect(function()
+        showLog = false
+        destroyLogGui()
+    end)
+
+    -- patient name
+    logHeader = Instance.new("TextLabel")
+    logHeader.Size = UDim2.new(1, -20, 0, 18)
+    logHeader.Position = UDim2.new(0, 10, 0, 28)
+    logHeader.BackgroundTransparency = 1
+    logHeader.Font = Enum.Font.Gotham
+    logHeader.TextSize = 13
+    logHeader.TextXAlignment = Enum.TextXAlignment.Left
+    logHeader.TextTruncate = Enum.TextTruncate.AtEnd
+    logHeader.TextColor3 = COL_DIM
+    logHeader.Text = "nobody at the door"
+    logHeader.Parent = frame
+
+    -- rows
+    logRows = {}
+    local y = 52
+    for _, item in ipairs(LOG_ORDER) do
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, -20, 0, 24)
+        row.Position = UDim2.new(0, 10, 0, y)
+        row.BackgroundTransparency = 1
+        row.Parent = frame
+
+        local dot = Instance.new("Frame")
+        dot.Size = UDim2.new(0, 8, 0, 8)
+        dot.Position = UDim2.new(0, 0, 0, 8)
+        dot.BackgroundColor3 = COL_UNKNOWN
+        dot.BorderSizePixel = 0
+        dot.Parent = row
+        Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+
+        local name = Instance.new("TextLabel")
+        name.Size = UDim2.new(0, 92, 1, 0)
+        name.Position = UDim2.new(0, 16, 0, 0)
+        name.BackgroundTransparency = 1
+        name.Font = Enum.Font.Gotham
+        name.TextSize = 13
+        name.TextXAlignment = Enum.TextXAlignment.Left
+        name.TextColor3 = Color3.fromRGB(215, 222, 240)
+        name.Text = item.label
+        name.Parent = row
+
+        local value = Instance.new("TextLabel")
+        value.Size = UDim2.new(1, -108, 1, 0)
+        value.Position = UDim2.new(0, 108, 0, 0)
+        value.BackgroundTransparency = 1
+        value.Font = Enum.Font.GothamMedium
+        value.TextSize = 13
+        value.TextXAlignment = Enum.TextXAlignment.Left
+        value.TextTruncate = Enum.TextTruncate.AtEnd
+        value.TextColor3 = COL_UNKNOWN
+        value.Text = "?"
+        value.Parent = row
+
+        logRows[item.key] = { dot = dot, value = value }
+        y = y + 24
+    end
+
+    logFooter = Instance.new("TextLabel")
+    logFooter.Size = UDim2.new(1, -20, 0, 18)
+    logFooter.Position = UDim2.new(0, 10, 1, -24)
+    logFooter.BackgroundTransparency = 1
+    logFooter.Font = Enum.Font.Gotham
+    logFooter.TextSize = 12
+    logFooter.TextXAlignment = Enum.TextXAlignment.Left
+    logFooter.TextColor3 = COL_DIM
+    logFooter.Text = "scans left: ?"
+    logFooter.Parent = frame
+end
+
+local function updateLogGui()
+    if not showLog then return end
+    if not logGui or not logGui.Parent then buildLogGui() end
+    if not logRows then return end
+
+    if logHeader then
+        logHeader.Text = currentName or "nobody at the door"
+    end
+
+    for _, item in ipairs(LOG_ORDER) do
+        local c = checks[item.key]
+        local r = logRows[item.key]
+        if c and r then
+            local col = stateColor(c.state)
+            r.dot.BackgroundColor3 = col
+            r.value.TextColor3 = col
+            local txt = c.state
+            if c.note and c.note ~= "" then
+                txt = txt .. "  " .. c.note
+            end
+            r.value.Text = txt
+        end
+    end
+
+    if logFooter then
+        logFooter.Text = ("scans left: %s")
+            :format(scansLeft == nil and "?" or tostring(scansLeft))
+    end
+end
+
+-- ═══════════════════════════════════════════════════
+--  TOOLS  (from ToolController)
+--
+--  CORRECTION: these are NOT Roblox Tools in the Backpack. ToolController
+--  equips inventory items through Remotes.Inventory.ItemEquip and fires a
+--  ToolActivated Signal that the ToolClick handlers listen to. That is why
+--  Humanoid:EquipTool never found the Anomaly Scanner.
+--
+--  Handlers seen in ToolClick.Handlers:
+--    Anomaly Scanner, Temperature Gun, Stockinette, Cotton Roll,
+--    Antibiotics, Antidote, Painkillers, Anti Inflammatories,
+--    Crucifix, Golden Crucifix, Fiberglass Roll, Wet Fiberglass Roll,
+--    Spray Bottle
+-- ═══════════════════════════════════════════════════
+local toolControllerCache = nil
+local function toolController()
+    if toolControllerCache then return toolControllerCache end
+    local ok, mod = pcall(function()
+        return require(ReplicatedStorage.Controllers.Tool.ToolController)
+    end)
+    if ok and type(mod) == "table" then toolControllerCache = mod end
+    return toolControllerCache
+end
+
+local function equippedTool()
+    local tc = toolController()
+    if not tc then return nil end
+    local ok, t = pcall(function() return tc:getEquippedTool() end)
+    if ok then return t end
+    return nil
+end
+
+-- equip an inventory item by name
+local function equipItem(name)
+    local tc = toolController()
+    if tc then
+        local ok = pcall(function() tc:equipFirstPersonTool(name) end)
+        if ok then return true end
+    end
+    -- fallback: talk to the same remote ToolController uses
+    local inv = ReplicatedStorage:FindFirstChild("Remotes")
+    inv = inv and inv:FindFirstChild("Inventory")
+    local eq = inv and inv:FindFirstChild("ItemEquip")
+    if eq then
+        return (pcall(function() eq:FireServer(name) end))
+    end
+    return false
+end
+
+-- press the currently held tool
+local function activateTool()
+    local tc = toolController()
+    if not tc then return false end
+    local tool = equippedTool()
+    if not tool then return false end
+    return (pcall(function() tc.ToolActivated:Fire(tool) end))
+end
+
+-- equip a named item then use it
+-- the hotbar buttons are named 1..10, not by item, so read the real
+-- inventory from PlayerStateController (ToolController observes the same
+-- "Inventory" value)
+local function playerState()
+    local ok, mod = pcall(function()
+        return require(ReplicatedStorage.Controllers.PlayerState.PlayerStateController)
+    end)
+    if ok and type(mod) == "table" then return mod end
+    return nil
+end
+
+-- ToolController reads the inventory with
+--     PlayerStateController:observeValue("Inventory", fn)
+-- and that callback fires immediately with the current value, so we can
+-- grab it synchronously instead of hunting for a getter.
+local function stateValue(key)
+    local ps = playerState()
+    if not ps then return nil end
+
+    local grabbed = nil
+    local conn = nil
+    local ok = pcall(function()
+        conn = ps:observeValue(key, function(v) grabbed = v end)
+    end)
+    if conn then
+        pcall(function()
+            if typeof(conn) == "RBXScriptConnection" then conn:Disconnect()
+            elseif type(conn) == "table" and conn.Disconnect then conn:Disconnect()
+            elseif type(conn) == "function" then conn() end
+        end)
+    end
+    if ok and grabbed ~= nil then return grabbed end
+
+    -- other shapes some builds expose
+    for _, fn in ipairs({
+        function() return ps:getValue(key) end,
+        function() return ps:get(key) end,
+        function() return ps[key] end,
+    }) do
+        local ok2, v = pcall(fn)
+        if ok2 and v ~= nil then return v end
+    end
+    return nil
+end
+
+local function inventoryNames()
+    local inv = stateValue("Inventory")
+    if type(inv) ~= "table" then return nil end
+    local names = {}
+    for k, v in pairs(inv) do
+        if type(k) == "string" then
+            if type(v) == "number" then
+                names[#names + 1] = ("%s x%d"):format(k, v)
+            elseif v == true then
+                names[#names + 1] = k
+            elseif type(v) == "table" then
+                names[#names + 1] = ("%s (%s)"):format(k,
+                    tostring(v.Amount or v.Count or v.Quantity or "?"))
+            else
+                names[#names + 1] = ("%s = %s"):format(k, tostring(v))
+            end
+        elseif type(v) == "string" then
+            names[#names + 1] = v
+        end
+    end
+    table.sort(names)
+    return names
+end
+
+-- do we actually own this item?
+local function hasItem(name)
+    local inv = stateValue("Inventory")
+    if type(inv) ~= "table" then return nil end   -- unknown, not "no"
+    if inv[name] ~= nil then return true end
+    for _, v in pairs(inv) do
+        if v == name then return true end
+    end
+    return false
+end
+
+local missingWarned = {}
+local function useItem(name)
+    if hasItem(name) == false then
+        if not missingWarned[name] then
+            missingWarned[name] = true
+            warn(("[NightInfirmary] you do not have a %s"):format(name))
+        end
+        return false
+    end
+
+    local cur = equippedTool()
+    local curName = cur and cur.Name
+    if curName ~= name then
+        if not equipItem(name) then return false end
+        task.wait(0.45)          -- equip animation
+    end
+    local now = equippedTool()
+    if not now or now.Name ~= name then
+        return false
+    end
+    return activateTool()
+end
+
+local function fireScan()
+    return useItem("Anomaly Scanner")
+end
+
+local function fireTempGun()
+    return useItem("Temperature Gun")
+end
+
+-- ── verdict helpers ──────────────────────────────────────────
+-- returns isAnomaly (bool or nil), source string
+local function currentVerdict(model)
+    model = model or currentPatient()
+
+    -- 1) AnomalyTell fired for this patient: only anomalies get tells
+    if tellForUuid == currentUuid and tellName then
+        return true, "tell: " .. tostring(tellName)
+    end
+    if model and tellSeen[model] then
+        return true, "tell: " .. tostring(tellSeen[model])
+    end
+
+    -- 2) the scanner, when we have its answer
+    if scanTruth ~= nil and scanTruthFor == currentUuid then
+        return scanTruth, "scanner"
+    end
+
+    -- 3) vitals outside the normal band are proof
+    local v, vwhy = anomalyByVitals(model)
+    if v == true then return true, "vitals: " .. tostring(vwhy) end
+
+    -- 4) attribute markers
+    local a, why = anomalyByAttributes(model)
+    if a == true then return true, tostring(why) end
+
+    local note = tostring(why)
+    if vwhy and vwhy ~= "no vitals visible" then
+        note = note .. " | " .. tostring(vwhy)
+    end
+    return nil, note
+end
+
+local function verdictWord(isAnom)
+    if isAnom == true  then return "ANOMALY" end
+    if isAnom == false then return "HUMAN" end
+    return "UNKNOWN"
+end
+
+local function verdictColor(isAnom)
+    if isAnom == true  then return Color3.fromRGB(255, 60, 60) end
+    if isAnom == false then return Color3.fromRGB(80, 220, 120) end
+    return Color3.fromRGB(255, 210, 60)
+end
+
+-- ═══════════════════════════════════════════════════
+--  ESP  — highlight plus a name tag over the head
+--  It reads the same evidence as the log, so it is only as sure as the
+--  log is: yellow means nothing has proven anything yet.
+-- ═══════════════════════════════════════════════════
+local function clearPatientEsp()
+    if espHighlight then
+        pcall(function() espHighlight:Destroy() end)
+        espHighlight = nil
+    end
+    for m, gui in pairs(espTags) do
+        pcall(function() gui:Destroy() end)
+        espTags[m] = nil
+    end
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d.Name == ESP_TAG then pcall(function() d:Destroy() end) end
+    end
+end
+
+local function espAnchor(model)
+    return model:FindFirstChild("Head")
+        or model.PrimaryPart
+        or model:FindFirstChild("HumanoidRootPart")
+        or model:FindFirstChildWhichIsA("BasePart")
+end
+
+local function makeNameTag(model)
+    local anchor = espAnchor(model)
+    if not anchor then return nil end
+
+    local bb = Instance.new("BillboardGui")
+    bb.Name = ESP_TAG
+    bb.Adornee = anchor
+    bb.Size = UDim2.new(0, 260, 0, 64)
+    bb.StudsOffset = Vector3.new(0, 2.8, 0)
+    bb.AlwaysOnTop = true
+    bb.MaxDistance = 250
+    bb.Parent = anchor
+
+    local nameLbl = Instance.new("TextLabel")
+    nameLbl.Name = "PatientName"
+    nameLbl.Size = UDim2.new(1, 0, 0.34, 0)
+    nameLbl.BackgroundTransparency = 1
+    nameLbl.Font = Enum.Font.GothamBold
+    nameLbl.TextSize = 16
+    nameLbl.TextColor3 = Color3.new(1, 1, 1)
+    nameLbl.TextStrokeTransparency = 0.4
+    nameLbl.Parent = bb
+
+    local verdictLbl = Instance.new("TextLabel")
+    verdictLbl.Name = "Verdict"
+    verdictLbl.Size = UDim2.new(1, 0, 0.34, 0)
+    verdictLbl.Position = UDim2.new(0, 0, 0.34, 0)
+    verdictLbl.BackgroundTransparency = 1
+    verdictLbl.Font = Enum.Font.GothamBold
+    verdictLbl.TextSize = 18
+    verdictLbl.TextStrokeTransparency = 0.4
+    verdictLbl.Parent = bb
+
+    local vitalLbl = Instance.new("TextLabel")
+    vitalLbl.Name = "Vitals"
+    vitalLbl.Size = UDim2.new(1, 0, 0.32, 0)
+    vitalLbl.Position = UDim2.new(0, 0, 0.68, 0)
+    vitalLbl.BackgroundTransparency = 1
+    vitalLbl.Font = Enum.Font.Gotham
+    vitalLbl.TextSize = 13
+    vitalLbl.TextColor3 = Color3.fromRGB(220, 220, 220)
+    vitalLbl.TextStrokeTransparency = 0.5
+    vitalLbl.Parent = bb
+
+    espTags[model] = bb
+    return bb
+end
+
+local function refreshPatientEsp()
+    if not patientEsp then clearPatientEsp() return end
+    local model = currentPatient()
+    if not model or not model.Parent then clearPatientEsp() return end
+
+    local isAnom = currentVerdict(model)
+    local col = verdictColor(isAnom)
+
+    if espHighlight and espHighlight.Adornee ~= model then
+        pcall(function() espHighlight:Destroy() end)
+        espHighlight = nil
+    end
+    if not espHighlight then
+        local h = Instance.new("Highlight")
+        h.Name = ESP_TAG
+        h.FillTransparency = 0.6
+        h.OutlineTransparency = 0
+        h.Adornee = model
+        h.Parent = model
+        espHighlight = h
+    end
+    pcall(function()
+        espHighlight.FillColor    = col
+        espHighlight.OutlineColor = col
+    end)
+
+    local bb = espTags[model]
+    if bb and not bb.Parent then espTags[model] = nil bb = nil end
+    if not bb then
+        for m, gui in pairs(espTags) do
+            if m ~= model then
+                pcall(function() gui:Destroy() end)
+                espTags[m] = nil
+            end
+        end
+        bb = makeNameTag(model)
+    end
+    if bb then
+        local nameLbl    = bb:FindFirstChild("PatientName")
+        local verdictLbl = bb:FindFirstChild("Verdict")
+        local vitalLbl   = bb:FindFirstChild("Vitals")
+        if nameLbl then nameLbl.Text = currentName or model.Name end
+        if verdictLbl then
+            verdictLbl.Text = verdictWord(isAnom)
+            verdictLbl.TextColor3 = col
+        end
+        if vitalLbl then
+            local bits = {}
+            if checks.heartbeat.state ~= "?" then
+                bits[#bits + 1] = "HR " .. checks.heartbeat.note
+            end
+            if checks.temperature.state ~= "?" then
+                bits[#bits + 1] = "T " .. checks.temperature.note
+            end
+            vitalLbl.Text = table.concat(bits, "   ")
+        end
+    end
+end
+
+-- ── patient log ──────────────────────────────────────────────
+-- We still have ZERO confirmed anomaly samples, so attribute detection is
+-- unproven. Log every patient with its full attribute set and whatever
+-- verdict we had, so the first anomaly that shows up is captured with the
+-- exact difference. Send me the file and I can finish the detector.
+local PATIENT_LOG = "NightInfirmary_patients.txt"
+local logLines = {}
+
+local function logPatient(name, model, verdict, source)
+    if not model then return end
+    local parts = {}
+    for k, v in pairs(model:GetAttributes()) do
+        parts[#parts + 1] = ("%s=%s"):format(k, tostring(v))
+    end
+    table.sort(parts)
+
+    local kids = {}
+    for _, c in ipairs(model:GetChildren()) do
+        kids[#kids + 1] = c.Name
+    end
+    table.sort(kids)
+
+    logLines[#logLines + 1] = ("[%s] %s | verdict=%s (%s) | attrs: %s | children: %s")
+        :format(os.date("%H:%M:%S"), tostring(name),
+                verdict == nil and "UNKNOWN" or (verdict and "ANOMALY" or "HUMAN"),
+                tostring(source),
+                table.concat(parts, ", "),
+                table.concat(kids, ", "))
+
+    if typeof(writefile) == "function" then
+        pcall(function() writefile(PATIENT_LOG, table.concat(logLines, "\n")) end)
+    end
+end
+
+-- ── notification ─────────────────────────────────────────────
+-- WindUI does not exist yet at this point in the file, so it is looked
+-- up lazily through the global the UI section sets below.
+local function notify(title, content, dur)
+    if not notifyVerdict then return end
+    local ui = rawget(getfenv(), "WindUI") or _G.SXH_WindUI
+    if not ui then return end
+    pcall(function()
+        ui:Notify({ Title = title, Content = content, Duration = dur or 5 })
+    end)
+end
+
+local function notifyVerdictFor(name, isAnom, why)
+    local word = verdictWord(isAnom)
+    notify(
+        (isAnom == true and "⚠ ANOMALY") or (isAnom == false and "✓ HUMAN") or "? UNKNOWN",
+        ("%s\n%s  (%s)"):format(tostring(name or "patient"), word, tostring(why)),
+        6
+    )
+end
+
+-- ── Register PC ──────────────────────────────────────────────
+-- CORRECTION: firesignal(RegisterPCActivated) only replays the SCREEN
+-- animation - RegisterPCController does nothing but bars and sounds, it
+-- never talks to the server. That is why the loading bar ran but the
+-- patient never went in.
+-- The real registration happens when you interact with the PC itself.
+-- The model carries the CollectionService tag "RegisterPC", so find it
+-- and trigger whatever interaction it actually uses.
+local function registerPCModel()
+    local ok, tagged = pcall(function()
+        return CollectionService:GetTagged("RegisterPC")
+    end)
+    if ok and tagged then return tagged[1] end
+    return nil
+end
+
+local function firePrompt(prompt)
+    if not prompt then return false end
+    local oldDist, oldHold, oldLos, oldEn =
+        prompt.MaxActivationDistance, prompt.HoldDuration,
+        prompt.RequiresLineOfSight, prompt.Enabled
+    pcall(function()
+        prompt.MaxActivationDistance = 1000
+        prompt.HoldDuration = 0
+        prompt.RequiresLineOfSight = false
+        prompt.Enabled = true
+    end)
+
+    local ok = false
+    if typeof(fireproximityprompt) == "function" then
+        ok = pcall(fireproximityprompt, prompt)
+    end
+    if not ok then
+        ok = pcall(function()
+            prompt:InputHoldBegin()
+            task.wait(0.1)
+            prompt:InputHoldEnd()
+        end)
+    end
+
+    pcall(function()
+        prompt.MaxActivationDistance = oldDist
+        prompt.HoldDuration = oldHold
+        prompt.RequiresLineOfSight = oldLos
+        prompt.Enabled = oldEn
+    end)
+    return ok
+end
+
+-- press the PC for real
+--
+-- The server validates ProximityPrompt distance itself, so raising
+-- MaxActivationDistance on the client is not enough - we have to actually
+-- be standing there. Teleport in, press, teleport back.
+local function runRegisterPC()
+    local model = registerPCModel()
+    if not model then
+        warn("[NightInfirmary] RegisterPC model not found")
+        return false
+    end
+
+    local prompts, clicks = {}, {}
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("ProximityPrompt") then
+            prompts[#prompts + 1] = d
+        elseif d:IsA("ClickDetector") then
+            clicks[#clicks + 1] = d
+        end
+    end
+
+    if #prompts == 0 and #clicks == 0 then
+        warn("[NightInfirmary] RegisterPC has nothing to press")
+        return false
+    end
+
+    -- stand at the PC so the server accepts the interaction
+    local anchor = model:IsA("BasePart") and model
+        or model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart", true)
+    local root, back = getRoot(), nil
+    if registerTeleport and anchor and root then
+        back = root.CFrame
+        pcall(function()
+            root.CFrame = anchor.CFrame * CFrame.new(0, 0, 4)
+            root.AssemblyLinearVelocity = Vector3.zero
+        end)
+        task.wait(0.35)
+    end
+
+    local pressed = false
+    for _, prompt in ipairs(prompts) do
+        if firePrompt(prompt) then pressed = true break end
+    end
+    if not pressed and typeof(fireclickdetector) == "function" then
+        for _, cd in ipairs(clicks) do
+            if pcall(fireclickdetector, cd, 0, "MouseClick") then
+                pressed = true
+                break
+            end
+        end
+    end
+
+    if back then
+        task.wait(0.5)
+        local r = getRoot()
+        if r then pcall(function() r.CFrame = back end) end
+    end
+
+    if not pressed then
+        warn("[NightInfirmary] the PC refused every interaction - "
+            .. "try standing at it and pressing Register Now")
+    end
+    return pressed
+end
+
+-- send the verdict:  letIn == true  -> accept,  false -> turn away
+local function decide(uuid, letIn)
+    local rem = remoteIn("RegisterForm", "RegisterFormDecided")
+    if not rem or not uuid then return false end
+    local ok = pcall(function() rem:FireServer(uuid, letIn) end)
+    if ok then
+        lastDecided = uuid
+        if autoRegister then
+            task.spawn(function()
+                task.wait(0.4)
+                runRegisterPC()
+            end)
+        end
+    end
+    return ok
+end
+
+-- work out the verdict for the patient currently at the door
+local function judgeCurrent()
+    -- a tell already fired for this patient: that is conclusive
+    if tellForUuid == currentUuid and tellName then
+        return true, "tell (" .. tostring(tellName) .. ")"
+    end
+
+    -- vitals and attribute markers are free, check before burning a scan
+    local model = currentPatient()
+    local v, vwhy = anomalyByVitals(model)
+    if v == true then return true, "vitals (" .. tostring(vwhy) .. ")" end
+    local a, awhy = anomalyByAttributes(model)
+    if a == true then return true, "attributes (" .. tostring(awhy) .. ")" end
+
+    -- A temperature reading counts, but we never take it ourselves: swapping
+    -- to the gun while the patient is handing over the form yanks the item
+    -- out of your hands mid-interaction. Use the Temperature Check button
+    -- when you want one, and the reading lands in the log either way.
+    if vitalForUuid == currentUuid and vitalReading.Temperature then
+        local t = vitalReading.Temperature
+        local band = VITAL_NORMAL.Temperature
+        if t < band.min or t > band.max then
+            return true, ("temperature %s outside %s-%s")
+                :format(tostring(t), band.min, band.max)
+        end
+    end
+
+    -- scanner result already in hand for this patient
+    if scanTruth ~= nil and scanTruthFor == currentUuid then
+        return scanTruth, "scanner"
+    end
+
+    if autoScanOnForm and (scansLeft == nil or scansLeft > 0) then
+        if not fireScan() then
+            if not scannerWarned then
+                scannerWarned = true
+                warn("[NightInfirmary] Anomaly Scanner not usable - without "
+                    .. "it only marked anomalies and tells can be caught")
+            end
+        elseif true then
+            local deadline = os.clock() + 3
+            while os.clock() < deadline do
+                if scanTruth ~= nil and scanTruthFor == currentUuid then
+                    return scanTruth, "scanner"
+                end
+                task.wait(0.1)
+            end
+        end
+    end
+
+    local isAnom, why = anomalyByAttributes(currentPatient())
+    if isAnom == true then
+        return true, "attributes (" .. tostring(why) .. ")"
+    end
+    -- attributes found nothing: that is NOT a clearance
+    return nil, "attributes (" .. tostring(why) .. ")"
+end
+
+-- ── reception desk ───────────────────────────────────────────
+-- workspace.Map.Inside.Reception.ReceptionDesk
+local function receptionDesk()
+    local map = workspace:FindFirstChild("Map")
+    local inside = map and map:FindFirstChild("Inside")
+    local rec = inside and inside:FindFirstChild("Reception")
+    local desk = rec and rec:FindFirstChild("ReceptionDesk")
+    if not desk then return nil end
+    if desk:IsA("BasePart") then return desk end
+    return desk.PrimaryPart or desk:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function tpToDesk()
+    local part = receptionDesk()
+    local root = getRoot()
+    if not part or not root then return false end
+    local ok = pcall(function()
+        local target = part.CFrame * CFrame.new(0, deskOffset, 0)
+        root.CFrame = CFrame.new(target.Position, target.Position
+            + part.CFrame.LookVector)
+        root.AssemblyLinearVelocity  = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+    end)
+    return ok
+end
+
+-- ── objectives ───────────────────────────────────────────────
+-- ObjectiveController is HUD text only - firing ObjectiveWarningOnClient
+-- client-side just prints "- Power Restored -" on screen and changes
+-- nothing on the server. So this WATCHES objectives instead, and gives
+-- you a scan for whatever actually has to be pressed.
+-- ── hooks ────────────────────────────────────────────────────
+if inInfirmaryPlace then
+    local info = remoteIn("RegisterForm", "RegisterFormInfo")
+    if info then
+        info.OnClientEvent:Connect(function(uuid, _pos, name)
+            currentUuid  = uuid
+            currentName  = name
+            scanTruth    = nil
+            scanTruthFor = nil
+            tellName     = nil
+            tellForUuid  = nil
+            vitalReading = {}
+            vitalForUuid = nil
+            nvSawSomething = false
+            resetChecks()
+            if patientEsp then pcall(clearPatientEsp) end
+
+            if autoDesk then
+                task.spawn(function()
+                    task.wait(0.2)
+                    tpToDesk()
+                end)
+            end
+
+            if autoScan and not autoDecide then
+                task.spawn(function()
+                    task.wait(0.5)
+                    fireScan()
+                end)
+            end
+
+            -- tell the player what walked up, even with auto decide off
+            task.spawn(function()
+                task.wait(0.4)
+                if currentUuid ~= uuid then return end
+                local isAnom, why = currentVerdict()
+                checks.verdict = {
+                    state = (isAnom == true and "ANOMALY")
+                         or (isAnom == false and "HUMAN") or "?",
+                    note  = tostring(why),
+                }
+                notifyVerdictFor(name, isAnom, why)
+                logPatient(name, currentPatient(), isAnom, why)
+            end)
+
+            if not autoDecide then return end
+            task.spawn(function()
+                task.wait(decideDelay)
+                if currentUuid ~= uuid or lastDecided == uuid then return end
+                local isAnom, why = judgeCurrent()
+
+                if isAnom == nil then
+                    -- we honestly do not know. Never guess "human" here:
+                    -- that is exactly how Tanner Morris got let in.
+                    warn(("[NightInfirmary] UNDECIDED: %s - %s")
+                        :format(tostring(name), tostring(why)))
+                    notify("? UNKNOWN - decide yourself",
+                        ("%s\n%s"):format(tostring(name), tostring(why)), 8)
+
+                    if unknownAction == "Turn away" then
+                        decide(uuid, false)
+                        print("[NightInfirmary] unknown -> TURNED AWAY (safe choice)")
+                    elseif unknownAction == "Let in" then
+                        decide(uuid, true)
+                        print("[NightInfirmary] unknown -> LET IN (your setting)")
+                    else
+                        print("[NightInfirmary] unknown -> left for you to decide")
+                    end
+                    return
+                end
+                -- anomaly -> turn away, normal -> let in
+                decide(uuid, not isAnom)
+                notify(
+                    isAnom and "Turned away" or "Let in",
+                    ("%s\n%s  (%s)"):format(tostring(name), verdictWord(isAnom), tostring(why)),
+                    5
+                )
+                print(("[NightInfirmary] %s -> %s  (%s)")
+                    :format(tostring(name), isAnom and "TURNED AWAY" or "LET IN", tostring(why)))
+            end)
+        end)
+    end
+
+    -- AnomalyTell: the game only fires this for anomalies, and hands over
+    -- the patient model. Free, instant, and impossible to fake.
+    local tellRem = remoteIn("AnomalyTell", "TriggerTell")
+    if tellRem then
+        tellRem.OnClientEvent:Connect(function(name, model)
+            if not name then return end
+            tellName    = tostring(name)
+            tellForUuid = currentUuid
+            if typeof(model) == "Instance" then
+                tellSeen[model] = tellName
+            end
+            if nvActive then nvSawSomething = true end
+            checks.verdict = { state = "ANOMALY", note = "tell: " .. tellName }
+            print(("[NightInfirmary] TELL: %s -> ANOMALY"):format(tellName))
+            notifyVerdictFor(currentName, true, "tell: " .. tellName)
+        end)
+    end
+
+    -- Temperature Gun: normal band is 36-38 straight from AnomalyMarkers
+    local tempRem = remoteIn("Tools", "TemperatureGunResult")
+    if tempRem then
+        tempRem.OnClientEvent:Connect(function(a, b)
+            local val = (type(a) == "number" and a)
+                or (type(b) == "number" and b) or nil
+            if val == nil then
+                print("[NightInfirmary] TemperatureGunResult sent "
+                    .. tostring(typeof(a)) .. ", " .. tostring(typeof(b))
+                    .. " - send me this")
+                return
+            end
+            vitalReading.Temperature = val
+            vitalForUuid = currentUuid
+            local band = VITAL_NORMAL.Temperature
+            local bad = (val < band.min or val > band.max)
+            checks.temperature = {
+                state = bad and "ABNORMAL" or "normal",
+                note  = ("%s C  (normal %s-%s)"):format(tostring(val), band.min, band.max),
+            }
+            print(("[NightInfirmary] TEMP: %s  (%s)"):format(
+                tostring(val), bad and "ABNORMAL" or "normal"))
+            if bad then
+                notifyVerdictFor(currentName, true, "temperature " .. tostring(val))
+            end
+        end)
+    end
+
+    -- Heart monitor: UpdateMonitorStateOnClient sends {Active, Heartrate}
+    -- (HeartMonitorStates enum). Normal band 45-100 from AnomalyMarkers,
+    -- and a flatline (0) is the classic anomaly reading.
+    local hbRem = remoteIn("HeartbeatMonitor", "UpdateMonitorStateOnClient")
+    if hbRem then
+        hbRem.OnClientEvent:Connect(function(state)
+            if type(state) ~= "table" then return end
+            if state.Active == false then
+                checks.heartbeat = { state = "?", note = "no patient connected" }
+                return
+            end
+            local rate = tonumber(state.Heartrate)
+            if rate == nil then
+                checks.heartbeat = { state = "?", note = "no reading" }
+                return
+            end
+            vitalReading.Heartbeat = rate
+            vitalForUuid = currentUuid
+
+            local band = VITAL_NORMAL.Heartbeat
+            local bad, note
+            if rate == 0 then
+                bad, note = true, "FLATLINE (0 BPM)"
+            elseif rate < band.min or rate > band.max then
+                bad = true
+                note = ("%d BPM  (normal %d-%d)"):format(rate, band.min, band.max)
+            else
+                bad = false
+                note = ("%d BPM"):format(rate)
+            end
+            checks.heartbeat = { state = bad and "ABNORMAL" or "normal", note = note }
+            print(("[NightInfirmary] HEART: %s"):format(note))
+            if bad then
+                notifyVerdictFor(currentName, true, "heartbeat " .. note)
+            end
+        end)
+    end
+
+    -- Night vision: we can see when it runs, but only you can see what it
+    -- shows. So the row records that you looked, and flips to ABNORMAL if
+    -- a tell or marker fired while you were looking.
+    local nvStart = remoteIn("NightVision", "StartNightVision")
+    local nvStop  = remoteIn("NightVision", "StopNightVision")
+    if nvStart then
+        nvStart.OnClientEvent:Connect(function()
+            nvActive = true
+            nvSawSomething = false
+            checks.nightvision = { state = "?", note = "looking..." }
+        end)
+    end
+    if nvStop then
+        nvStop.OnClientEvent:Connect(function()
+            nvActive = false
+            if nvSawSomething then
+                checks.nightvision = { state = "ABNORMAL", note = "something showed up" }
+            else
+                checks.nightvision = { state = "normal", note = "nothing unusual seen" }
+            end
+        end)
+    end
+
+    -- ESP refresh (2 Hz, and only while the toggle is on)
+    task.spawn(function()
+        while true do
+            if patientEsp then
+                pcall(refreshPatientEsp)
+                task.wait(0.5)
+            else
+                task.wait(0.8)
+            end
+        end
+    end)
+
+    local result = remoteIn("Tools", "AnomalyScannerResult")
+    if result then
+        result.OnClientEvent:Connect(function(isAnomaly, left)
+            scanTruth    = isAnomaly and true or false
+            scanTruthFor = currentUuid
+            if left ~= nil then scansLeft = left end
+            checks.verdict = {
+                state = scanTruth and "ANOMALY" or "HUMAN",
+                note  = "anomaly scanner",
+            }
+            notifyVerdictFor(currentName, scanTruth, "scanner")
+            -- scanner answers are ground truth: log them so the file has
+            -- labelled samples to compare attributes against
+            logPatient(currentName, currentPatient(), scanTruth, "SCANNER (truth)")
+        end)
+    end
+
+    -- objective banner: tells us what the game wants right now
+    local objRem = remoteIn("Objective", "ObjectiveWarningOnClient")
+    if objRem then
+        objRem.OnClientEvent:Connect(function(heading, sub)
+            lastObjective = tostring(heading)
+            print(("[NightInfirmary] OBJECTIVE: %s%s"):format(
+                lastObjective, sub and (" | " .. tostring(sub)) or ""))
+            notify("Objective", lastObjective .. (sub and ("\n" .. tostring(sub)) or ""), 6)
+
+        end)
+    end
+
+    local exhausted = remoteIn("Tools", "AnomalyScannerExhausted")
+    if exhausted then
+        exhausted.OnClientEvent:Connect(function() scansLeft = 0 end)
+    end
+
+end
+
+-- ═══════════════════════════════════════════════════
+--  ANTI-AFK
+-- ═══════════════════════════════════════════════════
+LocalPlayer.Idled:Connect(function()
+    if not antiAfk then return end
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end)
+
+-- auto create loop: keeps trying until the toggle goes off
+task.spawn(function()
+    while true do
+        if autoCreate and not inParty then
+            pcall(createParty)
+            local waited = 0
+            while autoCreate and waited < createDelay do
+                task.wait(0.25)
+                waited = waited + 0.25
+            end
+        else
+            task.wait(0.5)
+        end
+    end
+end)
+
+-- ═══════════════════════════════════════════════════
+--  UI  (WindUI)
+-- ═══════════════════════════════════════════════════
+setSplash("downloading UI library...")
+local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+setSplash("building interface...")
+_G.SXH_WindUI = WindUI
+
+-- ═══════════════════════════════════════════════════
+--  THEMES
+-- ═══════════════════════════════════════════════════
+WindUI:AddTheme({
+    Name        = "Shadow X Hub",
+    Accent      = Color3.fromHex("#040450"),
+    Background  = Color3.fromHex("#031638"),
+    Outline     = Color3.fromHex("#090964"),
+    Text        = Color3.fromHex("#ffffff"),
+    Placeholder = Color3.fromHex("#09246e"),
+    Button      = Color3.fromHex("#08368b"),
+    Icon        = Color3.fromHex("#9e9e9e"),
+})
+
+WindUI:AddTheme({
+    Name        = "Dark",
+    Accent      = Color3.fromHex("#18181b"),
+    Background  = Color3.fromHex("#101010"),
+    Outline     = Color3.fromHex("#3f4046"),
+    Text        = Color3.fromHex("#ffffff"),
+    Placeholder = Color3.fromHex("#7a7a7a"),
+    Button      = Color3.fromHex("#52525b"),
+    Icon        = Color3.fromHex("#a1a1aa"),
+})
+
+WindUI:AddTheme({
+    Name        = "Darker",
+    Accent      = Color3.fromHex("#000000"),
+    Background  = Color3.fromHex("#000000"),
+    Outline     = Color3.fromHex("#3f3f46"),
+    Text        = Color3.fromHex("#ffffff"),
+    Placeholder = Color3.fromHex("#7a7a7a"),
+    Button      = Color3.fromHex("#2f2f31"),
+    Icon        = Color3.fromHex("#a1a1aa"),
+})
+
+WindUI:AddTheme({
+    Name        = "Light",
+    Accent      = Color3.fromHex("#e4e4e7"),
+    Background  = Color3.fromHex("#f4f4f5"),
+    Outline     = Color3.fromHex("#d4d4d8"),
+    Text        = Color3.fromHex("#18181b"),
+    Placeholder = Color3.fromHex("#71717a"),
+    Button      = Color3.fromHex("#d4d4d8"),
+    Icon        = Color3.fromHex("#52525b"),
+})
+
+WindUI:AddTheme({
+    Name        = "Midnight",
+    Accent      = Color3.fromHex("#0f172a"),
+    Background  = Color3.fromHex("#0a0f1e"),
+    Outline     = Color3.fromHex("#1e3a5f"),
+    Text        = Color3.fromHex("#e2e8f0"),
+    Placeholder = Color3.fromHex("#475569"),
+    Button      = Color3.fromHex("#1e293b"),
+    Icon        = Color3.fromHex("#7dd3fc"),
+})
+
+WindUI:AddTheme({
+    Name        = "Rose",
+    Accent      = Color3.fromHex("#3b0a1e"),
+    Background  = Color3.fromHex("#1a0510"),
+    Outline     = Color3.fromHex("#831843"),
+    Text        = Color3.fromHex("#fce7f3"),
+    Placeholder = Color3.fromHex("#9d4e6a"),
+    Button      = Color3.fromHex("#500724"),
+    Icon        = Color3.fromHex("#f9a8d4"),
+})
+
+WindUI:AddTheme({
+    Name        = "Forest",
+    Accent      = Color3.fromHex("#14532d"),
+    Background  = Color3.fromHex("#052e16"),
+    Outline     = Color3.fromHex("#166534"),
+    Text        = Color3.fromHex("#dcfce7"),
+    Placeholder = Color3.fromHex("#4ade80"),
+    Button      = Color3.fromHex("#15803d"),
+    Icon        = Color3.fromHex("#86efac"),
+})
+
+WindUI:AddTheme({
+    Name        = "Ocean",
+    Accent      = Color3.fromHex("#0c4a6e"),
+    Background  = Color3.fromHex("#082f49"),
+    Outline     = Color3.fromHex("#0369a1"),
+    Text        = Color3.fromHex("#e0f2fe"),
+    Placeholder = Color3.fromHex("#38bdf8"),
+    Button      = Color3.fromHex("#075985"),
+    Icon        = Color3.fromHex("#7dd3fc"),
+})
+
+WindUI:SetTheme("Shadow X Hub")
+
+-- ═══════════════════════════════════════════════════
+--  LOCALIZATION  (en / th)
+-- ═══════════════════════════════════════════════════
+WindUI:Localization({
+    Enabled = true,
+    Prefix = "loc:",
+    DefaultLanguage = "en",
+    Translations = {
+        ["en"] = {
+            ["DSC_LOBBYSOON"]  = "Auto Redeem Code and Auto Buy Class will be added here",
+            ["DSC_PARTYSIZE"]  = "Party size (5+ needs the Extra Lobby Size gamepass)",
+            ["DSC_NIGHT"]      = "Night 1-3 (must be unlocked by your progress)",
+            ["DSC_AUTOCREATE"] = "Touch a random zone and create the party, retries until off",
+            ["DSC_CREATEDELAY"] = "Seconds between create attempts",
+            ["DSC_CREATENOW"]  = "Create a party once, right now",
+            ["DSC_LEAVE"]      = "Leave the party this script created",
+            ["DSC_AUTODECIDE"] = "Only answers when a marker or tell proves an anomaly. Never guesses",
+            ["DSC_DECIDEDELAY"] = "Seconds to wait before answering",
+            ["DSC_SCANNOW"]    = "Scan the patient at the door right now",
+            ["DSC_TEMPNOW"]    = "Temperature gun. Normal is 36-38 C",
+            ["DSC_LETIN"]      = "Let the current patient in",
+            ["DSC_TURNAWAY"]   = "Turn the current patient away",
+            ["DSC_AUTOREG"]    = "Run the register PC sequence after every decision",
+            ["DSC_REGTP"]      = "Stand at the PC to press it - the server checks distance",
+            ["DSC_REGNOW"]     = "Run the register sequence right now",
+            ["DSC_AUTODESK"]   = "Teleport to the reception desk when a patient arrives",
+            ["DSC_TPDESK"]     = "Go to the reception desk now",
+            ["DSC_UNKNOWN"]    = "What to do when neither the scanner nor attributes can tell",
+            ["DSC_AUTOSCANFORM"] = "Swaps to the scanner while the form is open. Off by default, it takes the item out of your hands",
+            ["DSC_SHOWLOG"]    = "A small draggable panel that stays on screen with the hub closed",
+            ["DSC_RESETLOG"]   = "Put the panel back in the middle left",
+            ["DSC_PATIENTESP"] = "Highlight and label the patient. Red anomaly, green human, yellow unproven",
+            ["DSC_NOTIFY"]     = "Pop a notification saying anomaly or human",
+            ["DSC_ANTIAFK"]    = "Blocks the 20 minute idle kick",
+            ["DSC_LANG"]       = "UI language",
+            ["DSC_KEYBIND"]    = "Key that shows / hides the UI",
+            ["DSC_THEME"]      = "UI color theme",
+        },
+        ["th"] = {
+            ["DSC_LOBBYSOON"]  = "Auto Redeem Code กับ Auto Buy Class จะเพิ่มตรงนี้ทีหลัง",
+            ["DSC_PARTYSIZE"]  = "จำนวนผู้เล่น (5+ ต้องมี gamepass Extra Lobby Size)",
+            ["DSC_NIGHT"]      = "คืนที่ 1-3 (ต้องปลดล็อคตามความคืบหน้า)",
+            ["DSC_AUTOCREATE"] = "สุ่มแตะ Zone แล้วสร้างปาร์ตี้ ลองซ้ำจนกว่าจะปิด",
+            ["DSC_CREATEDELAY"] = "วินาทีระหว่างการลองสร้างแต่ละครั้ง",
+            ["DSC_CREATENOW"]  = "สร้างปาร์ตี้ทันทีหนึ่งครั้ง",
+            ["DSC_LEAVE"]      = "ออกจากปาร์ตี้ที่สคริปสร้าง",
+            ["DSC_AUTODECIDE"] = "ตอบเฉพาะตอนมีหลักฐานว่าเป็น anomaly เท่านั้น ไม่เดา",
+            ["DSC_DECIDEDELAY"] = "หน่วงกี่วินาทีก่อนตอบ",
+            ["DSC_SCANNOW"]    = "สแกนคนไข้ที่ประตูตอนนี้",
+            ["DSC_TEMPNOW"]    = "ปืนวัดอุณหภูมิ ค่าปกติคือ 36-38 C",
+            ["DSC_LETIN"]      = "ให้คนไข้คนนี้เข้า",
+            ["DSC_TURNAWAY"]   = "ไล่คนไข้คนนี้กลับ",
+            ["DSC_AUTOREG"]    = "รันหน้าจอ register PC ทุกครั้งหลังตัดสิน",
+            ["DSC_REGTP"]      = "วาปไปยืนที่เครื่องก่อนกด เพราะเซิร์ฟเวอร์เช็คระยะ",
+            ["DSC_REGNOW"]     = "รันหน้าจอ register ตอนนี้เลย",
+            ["DSC_AUTODESK"]   = "วาปไปโต๊ะรับเมื่อมีคนไข้มาใหม่",
+            ["DSC_TPDESK"]     = "ไปที่โต๊ะรับตอนนี้",
+            ["DSC_UNKNOWN"]    = "ทำยังไงเมื่อทั้ง scanner และ attribute ตัดสินไม่ได้",
+            ["DSC_AUTOSCANFORM"] = "สลับไปถือสแกนเนอร์ตอนฟอร์มเปิดอยู่ ปิดไว้เป็นค่าเริ่มต้นเพราะมันแย่งของในมือ",
+            ["DSC_SHOWLOG"]    = "แผงเล็กๆ ลากได้ ค้างบนจอแม้ปิดหน้าต่างหลัก",
+            ["DSC_RESETLOG"]   = "ย้ายแผงกลับไปไว้ซ้ายกลางจอ",
+            ["DSC_PATIENTESP"] = "ไฮไลต์และติดป้ายคนไข้ แดง=anomaly เขียว=คน เหลือง=ยังไม่มีหลักฐาน",
+            ["DSC_NOTIFY"]     = "เด้งแจ้งเตือนว่าเป็นคนหรือ anomaly",
+            ["DSC_ANTIAFK"]    = "กันโดนเตะตอน AFK เกิน 20 นาที",
+            ["DSC_LANG"]       = "ภาษาของ UI",
+            ["DSC_KEYBIND"]    = "ปุ่มเปิด/ปิด UI",
+            ["DSC_THEME"]      = "ธีมสีของ UI",
+        },
+    },
+})
+
+-- ═══════════════════════════════════════════════════
+--  WINDOW
+-- ═══════════════════════════════════════════════════
+local Window = WindUI:CreateWindow({
+    Title  = "Night at Infirmary",
+    Icon   = "rbxassetid://118253533466049",
+    Author = "by Shadow X Hub",
+    Folder = "ShadowXHub/NightAtInfirmary",
+
+    Size                        = UDim2.fromOffset(200, 300),
+    MinSize                     = Vector2.new(560, 360),
+    MaxSize                     = Vector2.new(850, 600),
+    ToggleKey                   = Enum.KeyCode.Z,
+    Transparent                 = true,
+    Resizable                   = true,
+    SideBarWidth                = 200,
+    BackgroundImageTransparency = 0.5,
+    HideSearchBar               = true,
+    ScrollBarEnabled            = false,
+
+    User = {
+        Enabled   = true,
+        Anonymous = true,
+        Callback  = function() end,
+    },
+})
+
+Window:EditOpenButton({
+    Title           = "Night at Infirmary",
+    Icon            = "monitor",
+    CornerRadius    = UDim.new(0, 16),
+    StrokeThickness = 2,
+    Color           = ColorSequence.new(
+        Color3.fromHex("#016fec"),
+        Color3.fromHex("#1100ff")
+    ),
+    OnlyMobile = false,
+    Enabled    = true,
+    Draggable  = true,
+})
+
+-- ────────────────────────────────────────────────
+--  TAB : LOBBY  (Auto Redeem Code / Auto Buy Class come later)
+-- ────────────────────────────────────────────────
+local LobbyTab, JoinTab, InfirmaryTab
+local PartySizeDropdown, NightSlider, AutoCreateToggle, CreateDelaySlider
+local AutoDecideToggle, DecideModeDropdown, DecideDelaySlider
+local AutoDecideToggle, UnknownDropdown, DecideDelaySlider
+local AutoDeskToggle, AutoRegisterToggle, RegisterTpToggle
+local NotifyToggle, PatientEspToggle, ShowLogToggle
+local AutoScanToggle
+
+if not inInfirmaryPlace then
+    LobbyTab = Window:Tab({ Title = "Lobby", Icon = "house", Locked = false })
+    LobbyTab:Select()
+
+    LobbyTab:Section({ Title = "Lobby" })
+
+    LobbyTab:Paragraph({
+        Title = "Coming Soon",
+        Desc  = "loc:DSC_LOBBYSOON",
+    })
+end
+
+-- ────────────────────────────────────────────────
+--  TAB : AUTO JOIN
+-- ────────────────────────────────────────────────
+if not inInfirmaryPlace then
+
+JoinTab = Window:Tab({ Title = "Auto Join", Icon = "log-in", Locked = false })
+
+JoinTab:Section({ Title = "Party" })
+
+PartySizeDropdown = JoinTab:Dropdown({
+    Title    = "Party Size",
+    Desc     = "loc:DSC_PARTYSIZE",
+    Flag     = "PartySize",
+    Values   = { "1", "2", "3", "4", "5", "6" },
+    Value    = "1",
+    Callback = function(v) partySize = tonumber(v) or 1 end,
+})
+
+NightSlider = JoinTab:Slider({
+    Title = "Night",
+    Desc  = "loc:DSC_NIGHT",
+    Flag  = "PartyNight",
+    Step  = 1,
+    Value = { Min = 1, Max = 3, Default = 1 },
+    Callback = function(v) partyNight = tonumber(v) or 1 end,
+})
+
+JoinTab:Section({ Title = "Auto Create" })
+
+AutoCreateToggle = JoinTab:Toggle({
+    Title    = "Auto Create Party",
+    Desc     = "loc:DSC_AUTOCREATE",
+    Flag     = "AutoCreate",
+    Icon     = "users",
+    Type     = "Checkbox",
+    Value    = false,
+    Callback = function(v) autoCreate = v end,
+})
+
+CreateDelaySlider = JoinTab:Slider({
+    Title = "Retry Delay",
+    Desc  = "loc:DSC_CREATEDELAY",
+    Flag  = "CreateDelay",
+    Step  = 1,
+    Value = { Min = 2, Max = 30, Default = 5 },
+    Callback = function(v) createDelay = tonumber(v) or 5 end,
+})
+
+JoinTab:Button({
+    Title = "Create Party Now",
+    Desc  = "loc:DSC_CREATENOW",
+    Icon  = "play",
+    Callback = function() task.spawn(createParty) end,
+})
+
+JoinTab:Button({
+    Title = "Leave Party",
+    Desc  = "loc:DSC_LEAVE",
+    Icon  = "log-out",
+    Callback = function() task.spawn(leaveParty) end,
+})
+
+end -- not inInfirmaryPlace
+
+-- ────────────────────────────────────────────────
+--  TAB : INFIRMARY  (in-game place only)
+-- ────────────────────────────────────────────────
+if inInfirmaryPlace then
+
+InfirmaryTab = Window:Tab({ Title = "Infirmary", Icon = "stethoscope", Locked = false })
+InfirmaryTab:Select()
+
+InfirmaryTab:Section({ Title = "Patient Log" })
+
+ShowLogToggle = InfirmaryTab:Toggle({
+    Title    = "Show Log Panel",
+    Desc     = "loc:DSC_SHOWLOG",
+    Flag     = "ShowLog",
+    Icon     = "list",
+    Type     = "Checkbox",
+    Value    = true,
+    Callback = function(v)
+        showLog = v
+        if v then buildLogGui() else destroyLogGui() end
+    end,
+})
+
+InfirmaryTab:Button({
+    Title = "Reset Panel Position",
+    Desc  = "loc:DSC_RESETLOG",
+    Icon  = "move",
+    Callback = function()
+        if showLog then buildLogGui() end
+    end,
+})
+
+-- drive the panel
+task.spawn(function()
+    while true do
+        if showLog then
+            local isAnom, why = currentVerdict()
+            if isAnom == true then
+                checks.verdict = { state = "ANOMALY", note = tostring(why) }
+            elseif isAnom == false then
+                checks.verdict = { state = "HUMAN", note = tostring(why) }
+            elseif checks.verdict.state == "?" then
+                checks.verdict = { state = "?", note = tostring(why) }
+            end
+            pcall(updateLogGui)
+            task.wait(0.4)
+        else
+            task.wait(0.8)
+        end
+    end
+end)
+
+if showLog then task.spawn(buildLogGui) end
+
+InfirmaryTab:Section({ Title = "Take a Reading" })
+
+InfirmaryTab:Button({
+    Title = "Temperature Check",
+    Desc  = "loc:DSC_TEMPNOW",
+    Icon  = "thermometer",
+    Callback = function() task.spawn(fireTempGun) end,
+})
+
+InfirmaryTab:Button({
+    Title = "Anomaly Scan",
+    Desc  = "loc:DSC_SCANNOW",
+    Icon  = "search",
+    Callback = function() task.spawn(fireScan) end,
+})
+
+AutoScanToggle = InfirmaryTab:Toggle({
+    Title    = "Auto Scan on Form",
+    Desc     = "loc:DSC_AUTOSCANFORM",
+    Flag     = "AutoScanOnForm",
+    Icon     = "radar",
+    Type     = "Checkbox",
+    Value    = false,
+    Callback = function(v) autoScanOnForm = v end,
+})
+
+InfirmaryTab:Section({ Title = "Check-In Form" })
+
+InfirmaryTab:Button({
+    Title = "Let In",
+    Desc  = "loc:DSC_LETIN",
+    Icon  = "check",
+    Callback = function()
+        if currentUuid then decide(currentUuid, true) end
+    end,
+})
+
+InfirmaryTab:Button({
+    Title = "Turn Away",
+    Desc  = "loc:DSC_TURNAWAY",
+    Icon  = "x",
+    Callback = function()
+        if currentUuid then decide(currentUuid, false) end
+    end,
+})
+
+AutoDecideToggle = InfirmaryTab:Toggle({
+    Title    = "Auto Decide (marked only)",
+    Desc     = "loc:DSC_AUTODECIDE",
+    Flag     = "AutoDecide",
+    Icon     = "clipboard-check",
+    Type     = "Checkbox",
+    Value    = false,
+    Callback = function(v) autoDecide = v end,
+})
+
+UnknownDropdown = InfirmaryTab:Dropdown({
+    Title    = "When Unsure",
+    Desc     = "loc:DSC_UNKNOWN",
+    Flag     = "UnknownAction",
+    Values   = { "Skip (do nothing)", "Turn away", "Let in" },
+    Value    = "Skip (do nothing)",
+    Callback = function(v) unknownAction = v or "Skip (do nothing)" end,
+})
+
+DecideDelaySlider = InfirmaryTab:Slider({
+    Title = "Decide Delay",
+    Desc  = "loc:DSC_DECIDEDELAY",
+    Flag  = "DecideDelay",
+    Step  = 0.5,
+    Value = { Min = 0, Max = 10, Default = 1 },
+    Callback = function(v) decideDelay = tonumber(v) or 1 end,
+})
+
+InfirmaryTab:Section({ Title = "Movement" })
+
+AutoDeskToggle = InfirmaryTab:Toggle({
+    Title    = "TP to Desk on New Patient",
+    Desc     = "loc:DSC_AUTODESK",
+    Flag     = "AutoDesk",
+    Icon     = "move-3d",
+    Type     = "Checkbox",
+    Value    = false,
+    Callback = function(v) autoDesk = v end,
+})
+
+InfirmaryTab:Button({
+    Title = "TP to Desk",
+    Desc  = "loc:DSC_TPDESK",
+    Icon  = "map-pin",
+    Callback = function() task.spawn(tpToDesk) end,
+})
+
+InfirmaryTab:Section({ Title = "Register PC" })
+
+AutoRegisterToggle = InfirmaryTab:Toggle({
+    Title    = "Auto Register PC",
+    Desc     = "loc:DSC_AUTOREG",
+    Flag     = "AutoRegister",
+    Icon     = "monitor-check",
+    Type     = "Checkbox",
+    Value    = false,
+    Callback = function(v) autoRegister = v end,
+})
+
+RegisterTpToggle = InfirmaryTab:Toggle({
+    Title    = "TP to PC when registering",
+    Desc     = "loc:DSC_REGTP",
+    Flag     = "RegisterTeleport",
+    Icon     = "move-3d",
+    Type     = "Checkbox",
+    Value    = true,
+    Callback = function(v) registerTeleport = v end,
+})
+
+InfirmaryTab:Button({
+    Title = "Register Now",
+    Desc  = "loc:DSC_REGNOW",
+    Icon  = "play",
+    Callback = function() task.spawn(function() runRegisterPC() end) end,
+})
+
+InfirmaryTab:Section({ Title = "ESP" })
+
+PatientEspToggle = InfirmaryTab:Toggle({
+    Title    = "Patient ESP",
+    Desc     = "loc:DSC_PATIENTESP",
+    Flag     = "PatientEsp",
+    Icon     = "eye",
+    Type     = "Checkbox",
+    Value    = false,
+    Callback = function(v)
+        patientEsp = v
+        if v then pcall(refreshPatientEsp) else clearPatientEsp() end
+    end,
+})
+
+InfirmaryTab:Section({ Title = "Alerts" })
+
+NotifyToggle = InfirmaryTab:Toggle({
+    Title    = "Notify Verdict",
+    Desc     = "loc:DSC_NOTIFY",
+    Flag     = "NotifyVerdict",
+    Icon     = "bell",
+    Type     = "Checkbox",
+    Value    = true,
+    Callback = function(v) notifyVerdict = v end,
+})
+
+end -- inInfirmaryPlace
+
+-- ────────────────────────────────────────────────
+--  TAB : SETTING
+-- ────────────────────────────────────────────────
+local SettingTab = Window:Tab({ Title = "Setting", Icon = "settings", Locked = false })
+
+SettingTab:Section({ Title = "General" })
+
+local AntiAfkToggle = SettingTab:Toggle({
+    Title    = "Anti AFK",
+    Desc     = "loc:DSC_ANTIAFK",
+    Flag     = "AntiAfk",
+    Icon     = "coffee",
+    Type     = "Checkbox",
+    Value    = false,
+    Callback = function(v) antiAfk = v end,
+})
+
+local LanguageDropdown = SettingTab:Dropdown({
+    Title    = "Language",
+    Desc     = "loc:DSC_LANG",
+    Flag     = "Language",
+    Values   = { "en", "th" },
+    Value    = "en",
+    Callback = function(v)
+        pcall(function() WindUI:SetLanguage(v) end)
+    end,
+})
+
+local Keybind = SettingTab:Keybind({
+    Title = "Keybind",
+    Desc  = "loc:DSC_KEYBIND",
+    Flag  = "UIKeybind",
+    Value = "Z",
+    Callback = function(v)
+        pcall(function() Window:SetToggleKey(Enum.KeyCode[v]) end)
+    end,
+})
+
+SettingTab:Section({ Title = "Appearance" })
+
+local UIThemeDropdown = SettingTab:Dropdown({
+    Title    = "UI Theme",
+    Desc     = "loc:DSC_THEME",
+    Flag     = "UITheme",
+    Values   = { "Shadow X Hub", "Dark", "Darker", "Light", "Midnight", "Rose", "Forest", "Ocean" },
+    Value    = "Shadow X Hub",
+    Callback = function(sel)
+        pcall(function() WindUI:SetTheme(sel) end)
+    end,
+})
+
+-- ═══════════════════════════════════════════════════
+--  CONFIG — Save & Auto-Load
+-- ═══════════════════════════════════════════════════
+local ConfigManager = Window.ConfigManager
+local myConfig = ConfigManager:CreateConfig("config")
+
+local function reg(key, el)
+    if el then pcall(function() myConfig:Register(key, el) end) end
+end
+
+reg("PartySize",   PartySizeDropdown)
+reg("PartyNight",  NightSlider)
+reg("AutoCreate",  AutoCreateToggle)
+reg("CreateDelay", CreateDelaySlider)
+reg("AutoDecide",  AutoDecideToggle)
+reg("UnknownAction", UnknownDropdown)
+reg("DecideDelay", DecideDelaySlider)
+reg("AutoDesk",    AutoDeskToggle)
+reg("AutoRegister", AutoRegisterToggle)
+reg("RegisterTeleport", RegisterTpToggle)
+reg("NotifyVerdict", NotifyToggle)
+reg("PatientEsp",  PatientEspToggle)
+reg("ShowLog",     ShowLogToggle)
+reg("AutoScanOnForm", AutoScanToggle)
+myConfig:Register("AntiAfk",     AntiAfkToggle)
+myConfig:Register("Language",    LanguageDropdown)
+myConfig:Register("UIKeybind",   Keybind)
+myConfig:Register("UITheme",     UIThemeDropdown)
+
+task.spawn(function()
+    task.wait(0)
+    if NightSlider       then pcall(function() NightSlider:Set(1)       end) end
+    if CreateDelaySlider then pcall(function() CreateDelaySlider:Set(5)  end) end
+    if DecideDelaySlider then pcall(function() DecideDelaySlider:Set(1)  end) end
+
+    pcall(function() myConfig:Load() end)
+
+    if not partyNight  or partyNight  < 1 then partyNight  = 1 end
+    if not createDelay or createDelay < 2 then createDelay = 5 end
+
+    setSplash("ready")
+    task.wait(0.4)
+    killSplash()
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(10)
+        pcall(function() myConfig:Save() end)
+    end
+end)
