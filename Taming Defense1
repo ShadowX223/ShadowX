@@ -3849,9 +3849,9 @@ WindUI:Localization({
             ["SEC_APPEARANCE"]  = "Appearance",
             ["DSC_PLANTHOW"]    = "It places the moment the game re-arms the ghost rather than waiting a fixed time, so it keeps up with hand planting. Aim where you want the sapling to land. Min Gap only exists to stay under the server rate limit - raise it if plants start getting dropped.",
             ["DSC_AUTOPLANT"]   = "Keep placing wherever you are aiming",
-            ["DSC_PLANTEQUIP"]  = "Pull the sapling out for you by pressing its hotbar slot",
-            ["DSC_PLANTSLOT"]   = "Which hotbar slot holds the sapling",
-            ["DSC_PLANTEQUIPNOW"] = "Press that hotbar slot now",
+            ["DSC_PLANTEQUIP"]  = "Take the sapling out of the bag and hold it. It finds a free hotbar slot on its own",
+            ["DSC_PLANTITEM"]   = "Which sapling to plant",
+            ["DSC_PLANTEQUIPNOW"] = "Take it out and hold it now",
             ["DSC_PLANTDELAY"]  = "Floor between placements. 0 is as fast as the ghost re-arms",
             ["DSC_PLANTSPREAD"] = "Step this far in a random direction after each plant. 0 stays put",
             ["DSC_PLANTROTATE"] = "Turn the sapling a step before each plant",
@@ -4109,9 +4109,9 @@ WindUI:Localization({
             ["SEC_APPEARANCE"]  = "รูปแบบ",
             ["DSC_PLANTHOW"]    = "ปลูกทันทีที่เกมเตรียมเงาใหม่เสร็จ ไม่รอเวลาตายตัว จึงเร็วทันการปลูกมือ เล็งตรงไหนลงตรงนั้น ส่วน Min Gap มีไว้กันโดนเซิร์ฟเวอร์บล็อกเท่านั้น ถ้าปลูกแล้วหายให้เพิ่มค่านี้",
             ["DSC_AUTOPLANT"]   = "ปลูกไปเรื่อยๆ ตรงที่เล็งอยู่",
-            ["DSC_PLANTEQUIP"]  = "หยิบ sapling ออกมาให้เอง โดยกดช่อง hotbar",
-            ["DSC_PLANTSLOT"]   = "sapling อยู่ช่องไหน",
-            ["DSC_PLANTEQUIPNOW"] = "กดช่องนั้นตอนนี้",
+            ["DSC_PLANTEQUIP"]  = "เอา sapling ออกจากกระเป๋ามาถือให้เอง หาช่อง hotbar ว่างเองด้วย",
+            ["DSC_PLANTITEM"]   = "จะปลูกต้นอะไร",
+            ["DSC_PLANTEQUIPNOW"] = "เอาออกมาถือตอนนี้",
             ["DSC_PLANTDELAY"]  = "เว้นขั้นต่ำระหว่างต้น 0 = เร็วเท่าที่เงาพร้อม",
             ["DSC_PLANTSPREAD"] = "ขยับสุ่มทิศไกลเท่านี้หลังปลูกแต่ละต้น 0 = ยืนอยู่กับที่",
             ["DSC_PLANTROTATE"] = "หมุนต้นกล้าก่อนปลูกแต่ละครั้ง",
@@ -5351,30 +5351,44 @@ FarmTab:Slider({
 --  back, with only a small floor to stay under the server's rate limit.
 --
 --  EQUIPPING
---  Selecting a hotbar slot is a keypress in this game (UserInput binds
---  KeyCode.One and friends), and the slots live at
---      PlayerGui.HUD_Screen.Hotbar.HotbarSlotNNN
---  with a HotbarIndex attribute. So the sapling is equipped the same way
---  a person would rather than by faking inventory state.
+--  The hub already has equipItem(itemId), which does the whole job:
+--  find the item in the inventory, move it into a free hotbar slot with
+--  SET_HOTBAR, then hold it with USE_HOTBAR. Pressing a number key only
+--  worked if the sapling happened to already be on the bar, so this uses
+--  the real path instead and pulls it out of the bag on its own.
 -- ═══════════════════════════════════════════════════
+-- every sapling in Item_Nodes.Structures["Structures/Sapling"]
+local SAPLINGS = {
+    { id = "TREE_SAPLING",                name = "Tree Sapling" },
+    { id = "APPLE_TREE_SAPLING",          name = "Apple Tree Sapling" },
+    { id = "CORN_SAPLING",                name = "Corn Sapling" },
+    { id = "SLUMBER_GRAPE_SAPLING",       name = "Slumber Grape Sapling" },
+    { id = "SUN_KISSED_GRAPE_SAPLING",    name = "Sun-kissed Grape Sapling" },
+    { id = "SWIFTLEAF_SAPLING",           name = "Swiftleaf Sapling" },
+    { id = "MOON_BLOSSOM_SAPLING",        name = "Moon Blossom Sapling" },
+    { id = "SUNPETAL_FLOWER_SAPLING",     name = "Sunpetal Flower Sapling" },
+    { id = "DREAMSHADE_MUSHROOM_SAPLING", name = "Dreamshade Mushroom Sapling" },
+    { id = "IRONCAP_MUSHROOM_SAPLING",    name = "Ironcap Mushroom Sapling" },
+}
+
+local SAPLING_NAMES, SAPLING_BY_NAME = {}, {}
+for _, e in ipairs(SAPLINGS) do
+    SAPLING_NAMES[#SAPLING_NAMES + 1] = e.name
+    SAPLING_BY_NAME[e.name] = e.id
+end
+
 local Plant = {
     on        = false,
     minGap    = 0.25,    -- floor between placements
     spread    = 0,       -- studs to step between plants, 0 = stand still
     rotate    = false,
     autoEquip = true,
-    slot      = 1,       -- hotbar slot holding the sapling
+    item      = "TREE_SAPLING",
     placed    = 0,
     fails     = 0,
     module    = nil,
     status    = "idle",
     lastEquip = 0,
-}
-
-local HOTBAR_KEYS = {
-    Enum.KeyCode.One,   Enum.KeyCode.Two,   Enum.KeyCode.Three,
-    Enum.KeyCode.Four,  Enum.KeyCode.Five,  Enum.KeyCode.Six,
-    Enum.KeyCode.Seven, Enum.KeyCode.Eight, Enum.KeyCode.Nine,
 }
 
 function Plant.getModule()
@@ -5396,45 +5410,22 @@ function Plant.isActive()
     return ok and active == true
 end
 
--- press the hotbar slot, the way a player does
+-- pull the sapling out of the bag and hold it, via the hub's own path
 function Plant.equip()
-    if os.clock() - Plant.lastEquip < 0.5 then return end
+    if os.clock() - Plant.lastEquip < 0.6 then return false end
     Plant.lastEquip = os.clock()
 
-    local slot = math.clamp(math.floor(Plant.slot), 1, 9)
-
-    -- 1) keyboard, which is what the game actually listens for
-    local vim = nil
-    pcall(function() vim = game:GetService("VirtualInputManager") end)
-    if vim then
-        local key = HOTBAR_KEYS[slot]
-        local ok = pcall(function()
-            vim:SendKeyEvent(true, key, false, game)
-            task.wait(0.03)
-            vim:SendKeyEvent(false, key, false, game)
-        end)
-        if ok then return true end
+    local ok, got = pcall(equipItem, Plant.item)
+    if not ok then
+        Plant.status = "equip errored"
+        return false
     end
-
-    -- 2) the slot button itself
-    local ok2 = pcall(function()
-        local gui = LocalPlayer:FindFirstChild("PlayerGui")
-        local hud = gui and gui:FindFirstChild("HUD_Screen")
-        local bar = hud and hud:FindFirstChild("Hotbar")
-        if not bar then return end
-        for _, c in ipairs(bar:GetChildren()) do
-            if c:GetAttribute("HotbarIndex") == slot then
-                if typeof(firesignal) == "function" then
-                    firesignal(c.InputBegan, {
-                        UserInputType = Enum.UserInputType.MouseButton1,
-                        UserInputState = Enum.UserInputState.Begin,
-                    })
-                end
-                break
-            end
-        end
-    end)
-    return ok2
+    if not got then
+        Plant.status = "no " .. tostring(Plant.item) .. " in the bag"
+        return false
+    end
+    Plant.status = "equipped " .. tostring(Plant.item)
+    return true
 end
 
 function Plant.step()
@@ -5456,7 +5447,6 @@ function Plant.once()
     if not Plant.isActive() then
         if Plant.autoEquip then
             Plant.equip()
-            Plant.status = "equipping slot " .. tostring(Plant.slot)
         else
             Plant.status = "hold a sapling in your hotbar"
         end
@@ -5547,13 +5537,15 @@ local PlantEquipToggle = PlantTab:Toggle({
     Callback = function(v) Plant.autoEquip = v end,
 })
 
-local PlantSlotSlider = PlantTab:Slider({
-    Title = "Hotbar Slot",
-    Desc  = "loc:DSC_PLANTSLOT",
-    Flag  = "PlantSlot",
-    Step  = 1,
-    Value = { Min = 1, Max = 9, Default = 1 },
-    Callback = function(v) Plant.slot = tonumber(v) or 1 end,
+local PlantItemDropdown = PlantTab:Dropdown({
+    Title    = "Sapling",
+    Desc     = "loc:DSC_PLANTITEM",
+    Flag     = "PlantItem",
+    Values   = SAPLING_NAMES,
+    Value    = "Tree Sapling",
+    Callback = function(v)
+        Plant.item = SAPLING_BY_NAME[v] or "TREE_SAPLING"
+    end,
 })
 
 local PlantDelaySlider = PlantTab:Slider({
@@ -5592,10 +5584,15 @@ PlantTab:Button({
 })
 
 PlantTab:Button({
-    Title = "Equip Slot",
+    Title = "Equip Sapling",
     Desc  = "loc:DSC_PLANTEQUIPNOW",
     Icon  = "hand",
-    Callback = function() task.spawn(Plant.equip) end,
+    Callback = function()
+        task.spawn(function()
+            Plant.lastEquip = 0
+            Plant.equip()
+        end)
+    end,
 })
 
 PlantTab:Paragraph({
@@ -6272,7 +6269,7 @@ myConfig:Register("OpMaxTargets",      OpMaxTargetsSlider)
 myConfig:Register("AutoPlant",         AutoPlantToggle)
 myConfig:Register("PlantDelay",        PlantDelaySlider)
 myConfig:Register("PlantEquip",        PlantEquipToggle)
-myConfig:Register("PlantSlot",         PlantSlotSlider)
+myConfig:Register("PlantItem",         PlantItemDropdown)
 myConfig:Register("PlantSpread",       PlantSpreadSlider)
 myConfig:Register("PlantRotate",       PlantRotateToggle)
 myConfig:Register("AutoFarm",          AutoFarmToggle)
