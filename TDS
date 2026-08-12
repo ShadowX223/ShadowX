@@ -150,6 +150,28 @@ local wantPlay      = false  -- ผู้ใช้เปิดสวิตช์
 local autoVote      = false  -- โหวตแมพเองใน IntermissionLobby
 local wantMap       = ""     -- แมพที่ผู้ใช้เลือกไว้ในช่อง Select Map
 local voteRandom    = false  -- สุ่มแมพจากกระดานแทนที่จะใช้ที่เลือกไว้
+local voteByMap     = false  -- เปิดโหมดเลือกแมพเองไว้ไหม
+
+--  ประกาศล่วงหน้า ตัวจริงอยู่ท้ายส่วนเครื่องยนต์
+--  syncVote อยู่ตรงนี้เพราะสวิตช์สองตัวต้องใช้ร่วมกัน แต่ต้องเรียกลูปที่นิยามทีหลัง
+local autoVoteLoop
+
+--  ⚠ สองสวิตช์นี้ต้องคุมตัวแปรเดียวกันโดยไม่เขียนทับกัน
+--
+--  ของเดิมตัวสุ่มพอถูกปิดก็สั่ง autoVote = false แบบไม่มีเงื่อนไข
+--  ตอนโหลดคอนฟิก ถ้าตัวสุ่มถูกโหลดทีหลังตัวปกติ มันจะไปดับสวิตช์ที่เพิ่งติด
+--  สวิตช์บนจอยังโชว์ว่าเปิด แต่ตัวแปรข้างในเป็นปิด — จึงต้องกดปิดเปิดเองถึงจะทำงาน
+--
+--  ให้แต่ละสวิตช์จำสถานะของตัวเอง แล้วคำนวณผลรวมทีเดียว
+local function syncVote()
+    local want = voteByMap or voteRandom
+    if want and not autoVote then
+        autoVote = true
+        autoVoteLoop()
+    elseif (not want) and autoVote then
+        autoVote = false
+    end
+end
 local hasVIP        = false  -- มีเกมพาส VIP ไหม (เช็คครั้งเดียวตอนโหลด)
 local autoAgain     = false  -- กด Play Again ให้เองเมื่อเกมจบ
 local autoLobby     = false  -- กลับล็อบบี้หลักเมื่อเกมจบ (แพ้ให้ Play Again เสมอ)
@@ -255,6 +277,18 @@ local OPT = {
     autoSkip       = false,
     autoClaim      = false,
     claimEvery     = 5,
+
+    --  อัปสกิลเองที่ล็อบบี้ ไม่เกี่ยวกับมาโครหรือการเล่น
+    autoSkill      = false,
+    skillPick      = {},    -- ชื่อสายที่อนุญาต ว่าง = ทุกสาย
+
+    --  ของใช้ในสนาม เปิดใช้เองอัตโนมัติ แยกจากมาโครคนละสวิตช์
+    autoItem       = false,
+    itemPick       = {},    -- ชื่อของที่อนุญาตให้ใช้ ว่าง = ใช้ได้ทุกชิ้นที่ใส่มา
+    itemMinPack    = 8,     -- ศัตรูต้องกองกันกี่ตัวถึงจะยิง
+    itemPackRadius = 12,    -- นับว่ากองกันภายในรัศมีกี่สตัด
+    itemHpPercent  = 50,    -- เลือดฐานต่ำกว่ากี่เปอร์เซ็นต์ให้ใช้ทันที
+    itemEvery      = 20,    -- เว้นระหว่างการใช้แต่ละครั้งกี่วินาที
     claim          = { Playtime = true, ["Daily Spin"] = true,
                        ["Daily Reward"] = true,
                        Quests = true, Achievements = true },
@@ -334,7 +368,7 @@ local MSG = {
         WAIT_CASH    = "[%d/%d] waiting for $%d — have $%d",
         DOING        = "[%d/%d] %s%s",
         ATTEMPT      = "  attempt %d",
-        DONE_ALL     = "Finished all %d commands",
+        DONE_ALL     = "Finished all %d commands (%d in queue, %d abilities, %d votes%s)",
         DONE_SKIP    = "Finished — skipped %d commands",
         WAIT_MATCH   = " · waiting for a new match",
         SKIPPED      = "Skipped command %d (%s) — timed out after %ds",
@@ -342,6 +376,7 @@ local MSG = {
         NO_LOADOUT   = "This macro has no saved loadout — skipping the check",
         CANT_READ_LO = "Cannot read the current loadout — skipping the check",
         SLOT_DIFF    = "Slot %s: recorded $%s%s → now %s",
+        LO_MISSING   = "Not equipped: %s",
         EMPTY_SLOT   = "empty",
         LO_OK        = "✓ Loadout matches the recording",
         LO_BAD       = "⚠ Loadout does not match",
@@ -374,6 +409,7 @@ local MSG = {
         A_ABILITY = "Use ability",
         A_SKIP    = "Skip wave",
         A_OPTION  = "Set option",
+        A_ITEM    = "Use item",
         PLACE_INFO   = " · %d towers on the field at that moment",
         CRASH        = "Script error: %s",
         CRASH_STOP   = "Stopped by a script error — please send this to the script author",
@@ -400,7 +436,7 @@ end
 local ACT_KEY = {
     place = "A_PLACE", upgrade = "A_UPGRADE", target = "A_TARGET",
     sell  = "A_SELL",  ability = "A_ABILITY", skip   = "A_SKIP",
-    option = "A_OPTION",
+    option = "A_OPTION", item = "A_ITEM",
 }
 
 local function actionLabel(a)
@@ -696,7 +732,75 @@ end
 
 local lastWaveNum = nil        -- เลขที่อ่านได้ล่าสุด ใช้ตอนป้ายอ่านไม่ได้ชั่วคราว
 
+--  ⚠ เลขเวฟจริงอยู่ใน GameState ไม่ใช่ State.Wave และไม่ต้องอ่านจากป้ายด้วย
+--
+--  State.Wave เป็น IntValue ที่ "ค้างอยู่ที่ 0 ตลอดทั้งเกม" ใช้ไม่ได้เลย
+--  (ยืนยันจาก Debug TDS Wave Time ตอนนั้นเกมอยู่เวฟ 19 แต่ State.Wave ยังเป็น 0)
+--  ผมถึงต้องไปไล่อ่านตัวหนังสือจากป้ายบนจอมาตลอด ซึ่งพังได้ทุกครั้งที่เกมขยับ UI
+--
+--  ของจริงคือ GameState.Wave  ซึ่งตอนนั้นอ่านได้ 19 ตรงกับที่เห็นบนจอพอดี
+--  เป็นค่าที่เซิร์ฟเวอร์ส่งมา ไม่ผ่านการจัดรูปแบบ ไม่มีคำว่า "∞" หรือ "--" ให้ต้องแปล
+local gameStateMod = nil
+
+local function gameStateTable()
+    if gameStateMod == nil then
+        local ok, mod = pcall(function()
+            return require(ReplicatedStorage.Shared.Modules.GameState)
+        end)
+        gameStateMod = (ok and type(mod) == "table") and mod or false
+    end
+    return gameStateMod or nil
+end
+
+--  นาฬิกาของเซิร์ฟเวอร์ ใช้แทน os.clock ในเรื่องที่ต้องตรงกับเกม
+--  ตัวเดียวกับที่ใช้คำนวณคูลดาวน์สกิล และตรงกับ GameState.ServerTime
+local serverTicksMod = nil
+
+local function serverNow()
+    if serverTicksMod == nil then
+        local ok, mod = pcall(function()
+            return require(ReplicatedStorage.Shared.Modules.ServerTicks)
+        end)
+        serverTicksMod = (ok and type(mod) == "table") and mod or false
+    end
+    if serverTicksMod and type(serverTicksMod.getTime) == "function" then
+        local ok, t = pcall(serverTicksMod.getTime)
+        if ok and type(t) == "number" then return t end
+    end
+    return os.clock()
+end
+
+--  เหลืออีกกี่วินาทีเวฟถัดไปจะเริ่ม  คืน nil ถ้าตอนนี้กำลังสู้อยู่
+--
+--  State.Timer.Time นับถอยหลังเฉพาะช่วงพักก่อนเวฟถัดไป
+--  ระหว่างที่เวฟกำลังดำเนินอยู่ มันจะเด้งไปเป็นค่าประมาณแสนแล้วไล่ลงทีละหนึ่ง
+--  (เห็นชัดในบันทึก 73→70→…→1 แล้วกระโดดไป 100000→99999→99998→…)
+--  ค่าเกินเก้าหมื่นจึงแปลว่า "ไม่มีตัวนับ" ไม่ใช่ "เหลืออีกแสนวินาที"
+--  เกณฑ์เก้าหมื่นตรงกับที่ซอร์สเกมใช้ตัดสินว่าจะโชว์เครื่องหมายอินฟินิตี้
+local function waveTimeLeft()
+    local st = ReplicatedStorage:FindFirstChild("State")
+    local tm = st and st:FindFirstChild("Timer")
+    local tv = tm and tm:FindFirstChild("Time")
+    local en = tm and tm:FindFirstChild("Enabled")
+    if not tv then return nil end
+    if en and en.Value == false then return nil end
+
+    local v = tonumber(tv.Value)
+    if not v or v >= 90000 or v < 0 then return nil end
+    return v
+end
+
 local function getWave()
+    --  ถามเกมตรงๆ ก่อนเสมอ
+    local gs = gameStateTable()
+    if gs then
+        local ok, w = pcall(function() return gs.Wave end)
+        if ok and type(w) == "number" and w >= 0 then
+            lastWaveNum = w
+            return w
+        end
+    end
+
     if not (waveLabel and waveLabel.Parent) then
         waveLabel = findWaveLabel()
     end
@@ -771,14 +875,57 @@ local function getDifficulty()
     return (d and d.Value) or "?"
 end
 
---  เงินในเกมไม่ได้อยู่ที่ LocalPlayer.Cash — ตรงนั้นอ่านได้ 0 ตลอด
---  ทั้งที่บนจอโชว์ $612 ตัวเลขบน hotbar เป็นที่เดียวที่เชื่อได้ตอนนี้
---  จึงต้องอ่านจากข้อความ ซึ่งเป็นจุดเปราะจุดเดียวของสคริปต์นี้
---  ถ้าเกมแก้ UI ตรงนี้ "รอเงินพอ" จะไม่ทำงาน แต่ส่วนอื่นยังรอด
---  เพราะทุกคำสั่งมีการยืนยันผลหลังส่งอยู่แล้ว
-local cashLabel = nil
+--  เงิน อ่านจากตัวเกมโดยตรง ไม่ใช่จากตัวหนังสือบนจออีกแล้ว
+--
+--  เดิมไล่ลูกของ ReactUniversalHotbar หาป้ายชื่อ amount แล้วตัดอักษรที่ไม่ใช่เลขทิ้ง
+--  เพราะตอนนั้นผมหาที่อื่นไม่เจอ LocalPlayer.Cash ก็อ่านได้ 0 ตลอด
+--
+--  ที่อยู่จริงมาจาก Hotbar บรรทัด 105-108
+--      PlayerReplicator.GetLocalPlayer():andThen(function(p)
+--          p.Replicator:GetStateChangedSignal("Cash")
+--      end)
+--  ยืนยันด้วยการรันจริงแล้ว ใช้ได้สี่ทาง Get("Cash") · WaitForState("Cash")
+--  · .Replicator.State.Cash · box.Cash   ส่วน GetState("Cash") คืน nil ห้ามใช้
+--  เลือกอ่าน .State.Cash เป็นหลักเพราะเป็นการหยิบค่าจากตารางตรงๆ
+--  ไม่เรียกฟังก์ชัน ไม่มีทางหยุดรอ ซึ่งสำคัญมากเพราะจุดนี้ถูกเรียกถี่ที่สุดในสคริปต์
+--
+--  ⚠ ป้ายบนจอตามหลังความจริงหนึ่งจังหวะเสมอ ไม่ใช่แค่ทฤษฎี
+--  จากบันทึกจริง เทียบกัน 40 ครั้ง ต่างกัน 7 ครั้ง ห่างตั้งแต่ 4 ถึง 67
+--      ตัวเกม 468  ป้ายบนจอ 401
+--      ตัวเกม 685  ป้ายบนจอ 646
+--  ส่วนต่างนั้นคือเงินที่เรามีอยู่จริงแต่สคริปต์ไม่รู้ แล้วก็นั่งรอต่อไปโดยไม่จำเป็น
+--
+--  ป้ายบนจอยังเก็บไว้เป็นทางสำรอง เผื่อเกมเปลี่ยนโครงสร้างในอัปเดตหน้า
+local cashLabel  = nil
+local cashEntity = nil       -- ตัวผู้เล่นจาก PlayerReplicator  หาครั้งเดียวพอ
+local cashAsked  = false
 
-local function getCash()
+local function resolveCashEntity()
+    if cashEntity or cashAsked then return end
+    cashAsked = true
+    task.spawn(function()
+        pcall(function()
+            local inst = ReplicatedStorage:FindFirstChild("Client")
+            inst = inst and inst:FindFirstChild("Modules")
+            inst = inst and inst:FindFirstChild("Replicators")
+            inst = inst and inst:FindFirstChild("PlayerReplicator")
+            if not inst then return end
+
+            local mod = require(inst)
+            if type(mod) ~= "table" or type(mod.GetLocalPlayer) ~= "function" then return end
+
+            --  คืน promise ไม่ใช่ค่าตรงๆ ต้องรับผ่าน andThen
+            local p = mod.GetLocalPlayer()
+            if type(p) == "table" and type(p.andThen) == "function" then
+                p:andThen(function(box) cashEntity = box end)
+            else
+                cashEntity = p
+            end
+        end)
+    end)
+end
+
+local function cashFromUI()
     if cashLabel and cashLabel.Parent then
         return tonumber((cashLabel.Text:gsub("[^%d]", "")))
     end
@@ -796,6 +943,64 @@ local function getCash()
         end
     end
     return nil
+end
+
+local function getCash()
+    resolveCashEntity()
+
+    local box = cashEntity
+    if box then
+        local ok, v = pcall(function()
+            local r = box.Replicator
+            local s = r and r.State
+            local c = s and s.Cash
+            if type(c) == "number" then return c end
+
+            --  ทางสำรองในตัวเกมเอง เผื่อรุ่นที่วางค่าไว้คนละที่
+            if r and type(r.Get) == "function" then
+                local g = r:Get("Cash")
+                if type(g) == "number" then return g end
+            end
+            if type(box.Cash) == "number" then return box.Cash end
+            return nil
+        end)
+        if ok and type(v) == "number" then return v end
+    end
+
+    --  อ่านจากตัวเกมไม่ได้จริงๆ ค่อยถอยไปอ่านป้ายบนจอ
+    return cashFromUI()
+end
+
+--  ทาวเวอร์ที่ใส่อยู่ตอนนี้ ช่อง → ชื่อ
+--
+--  ตัวเดียวกับที่ใช้อ่านเงิน มีคีย์นี้ติดมาด้วย ยืนยันจากการรันจริง
+--      EquippedTowers = { 1="Farm", 2="Scout", 3="DJ Booth", 4="Commander", 5="Pursuit" }
+--  เป็นชื่อทาวเวอร์ตรงๆ ไม่ต้องเดาจากราคาเหมือนวิธีเดิม
+local function equippedTowers()
+    resolveCashEntity()
+    local b = cashEntity
+    if not b then return nil end
+
+    local ok, out = pcall(function()
+        local t = b.EquippedTowers
+        if type(t) ~= "table" then return nil end
+
+        local copy = {}
+        for k, v in pairs(t) do
+            if type(v) == "string" and v ~= "" then
+                copy[tostring(k)] = v
+            end
+        end
+
+        --  ⚠ ห้ามคืน nil ตอนตารางว่าง
+        --
+        --  "ถอดทาวเวอร์ออกหมด" กับ "อ่านค่าไม่ได้" เป็นคนละเรื่องกันคนละโลก
+        --  เดิมคืน nil ทั้งสองกรณี ตอนถอดหมดจึงขึ้นว่าอ่านไม่ได้แล้วข้ามการตรวจไป
+        --  ทั้งที่นั่นคือกรณีที่ควรเตือนดังที่สุด เพราะไม่มีทาวเวอร์ให้วางเลยสักตัว
+        --  ตารางว่างคือคำตอบที่ถูกต้อง ไม่ใช่ความล้มเหลว
+        return copy
+    end)
+    return ok and out or nil
 end
 
 --  ราคาของทาวเวอร์ในแต่ละช่อง hotbar
@@ -879,6 +1084,35 @@ local function towerDefaults(kind)
     return statsCache[kind] or nil
 end
 
+--  ราคาวางของทาวเวอร์ชนิดนี้ อ่านจากโมดูลเกม
+--
+--  ⚠ ต้องอยู่ใต้ towerDefaults  ตอนแรกผมวางไว้ข้างบนแล้วมันเรียกไม่ถึง
+--  Lua ผูกตัวแปรตอนสร้างฟังก์ชัน ไม่ใช่ตอนเรียก วางผิดที่ก็ได้ค่าว่างเงียบๆ
+--
+--  โมดูล Upgrade บรรทัด 218 เขียนไว้ว่าราคาตั้งต้นอยู่ที่ Defaults.Price
+--      local Price = p2.Defaults.Price
+--  แล้วผ่านชั้นเดียวกับราคาอัปเกรด คือ PriceScale ของด่าน
+--
+--  ⚠ ยังไม่เอามาแทนราคาจากช่องบนจอ ใช้เป็นทางสำรองเมื่ออ่านช่องไม่ได้เท่านั้น
+--  ผมยังไม่ได้ยืนยันด้วยการรันจริงว่าเลขสองทางนี้ตรงกันทุกกรณี
+--  โดยเฉพาะตอนมีส่วนลดจาก Commander หรือ DJ Booth ซึ่งราคาวางอาจลดตามด้วย
+--  ถ้าเอามาแทนแล้วมันสูงกว่าจริง มาโครจะนั่งรอเงินที่ไม่ต้องใช้ทุกคำสั่ง
+--  ซึ่งแย่กว่าการอ่านช้าหนึ่งจังหวะแบบตอนนี้มาก
+local function placePriceOf(kind)
+    local d = towerDefaults(kind)
+    local base = d and tonumber(d.Price)
+    if not base then return nil end
+
+    local price = base
+    pcall(function()
+        local st = ReplicatedStorage:FindFirstChild("State")
+        local ps = st and st:FindFirstChild("PriceScale")
+        local v  = ps and tonumber(ps.Value)
+        if v and v > 0 then price = price * v end
+    end)
+    return math.floor(price)
+end
+
 --  ตารางราคาอัปเกรดของทาวเวอร์ชนิดนี้
 --
 --  โครงสร้างที่ยืนยันแล้วจาก Debug TDS Range Price:
@@ -911,9 +1145,32 @@ local function upgradeCosts(kind, golden)
         local ups = variant and variant.Upgrades
         if type(ups) ~= "table" then return nil end
 
+        --  ⚠ ขั้นที่แยกสายไม่มี .Cost ตรงๆ
+        --
+        --  จาก Stats ของ Pursuit (ทาวเวอร์แยกสายตัวจริง)
+        --      Upgrades[4] = { Title = "...", Cost = 9500 }        ขั้นปกติ
+        --      Upgrades[5] = { [1] = {Cost=47500}, [2] = {Cost=13500} }   ขั้นแยกสาย
+        --
+        --  ของเดิมอ่าน Upgrades[5].Cost ได้ nil แล้วสรุปว่าตันแล้ว
+        --  ทั้งมาโครและ Auto Upgrade จึงหยุดอัปที่ขั้นก่อนแยกสายเสมอ
+        --  ทาวเวอร์แยกสายไม่มีวันได้ขึ้นขั้นสุดท้ายเลย
+        --
+        --  ขั้นแยกสายเก็บเป็นตารางย่อย ดัชนีคือหมายเลขสาย ตรงกับ Path ที่ส่งให้เซิร์ฟเวอร์
         local costs = {}
         for i, u in ipairs(ups) do
-            costs[i] = tonumber(type(u) == "table" and u.Cost) or nil
+            if type(u) ~= "table" then
+                costs[i] = nil
+
+            elseif u.Cost ~= nil then
+                costs[i] = tonumber(u.Cost)
+
+            elseif type(u[1]) == "table" then
+                local byPath = {}
+                for p, opt in ipairs(u) do
+                    byPath[p] = tonumber(type(opt) == "table" and opt.Cost) or nil
+                end
+                if next(byPath) then costs[i] = byPath end
+            end
         end
         return next(costs) and costs or nil
     end)
@@ -952,68 +1209,570 @@ end
 --  แค่ถอยไปใช้การนับวินาทีแทน ซึ่งยังพอใช้ได้
 local clientAtoms = nil
 
---  พิกัดของบอสทุกตัวในสนาม
---
---  ตัวศัตรูแต่ละตัวมีคีย์ .Model ที่เป็นโมเดลจริงในโลก (ยืนยันจาก Debug TDS Range Price)
---  อ่าน GetPivot() ของโมเดลนั้นได้พิกัดที่ตรงกับสิ่งที่ตาเห็น
---  ตารางของศัตรูไม่มีคีย์พิกัดตรงๆ ให้อ่าน ต้องผ่านโมเดลทางเดียว
-local function bossPositions()
+local function atoms()
     if clientAtoms == nil then
         local ok, mod = pcall(function()
             return require(ReplicatedStorage.Shared.Modules.ClientAtoms)
         end)
         clientAtoms = (ok and type(mod) == "table") and mod or false
     end
-    if not clientAtoms then return {} end
+    return clientAtoms or nil
+end
 
-    local ok, out = pcall(function()
-        local atom = clientAtoms.enemyReplicators
-        local reps = (type(atom) == "function") and atom() or atom
-        if type(reps) ~= "table" then return {} end
+--  รายชื่อบอสในสนามตอนนี้
+--
+--  ⚠ เกมกรองไว้ให้แล้ว ไม่ต้องกรองเอง
+--  ClientAtoms มีอะตอมชื่อ bosses อยู่แล้ว (ยืนยันจาก Debug TDS Cash Boss)
+--  ใช้ตัวนี้ก่อนเสมอ ถูกกว่าและตรงกับแถบเลือดบอสที่ผู้เล่นเห็นบนจอ
+--  ถ้าอ่านไม่ได้ค่อยถอยไปกรองจาก enemyReplicators เองแบบเดิม
+local function bossList()
+    local A = atoms()
+    if not A then return {} end
 
-        local found = {}
+    local function read(name)
+        local atom = A[name]
+        local ok, v = pcall(function()
+            return (type(atom) == "function") and atom() or atom
+        end)
+        return (ok and type(v) == "table") and v or nil
+    end
+
+    local out = {}
+
+    local list = read("bosses")
+    if list then
+        for _, e in pairs(list) do
+            if type(e) == "table" then table.insert(out, e) end
+        end
+        if #out > 0 then return out end
+    end
+
+    local reps = read("enemyReplicators")
+    if reps then
         for _, e in pairs(reps) do
             local mods = type(e) == "table" and e.Modifiers
-            if mods and type(mods.Get) == "function" and mods:Get("Boss") then
-                local mdl = e.Model
-                if typeof(mdl) == "Instance" and mdl.Parent then
-                    local okP, p = pcall(function()
-                        return mdl:IsA("Model") and mdl:GetPivot().Position or mdl.Position
-                    end)
-                    if okP and typeof(p) == "Vector3" then
-                        table.insert(found, p)
+            local ok, isBoss = pcall(function()
+                return mods and type(mods.Get) == "function" and mods:Get("Boss")
+            end)
+            if ok and isBoss then table.insert(out, e) end
+        end
+    end
+    return out
+end
+
+--  ⚠ ถอด bossPositions ออกแล้ว มีแต่ bossDistance ที่เรียก และตัวนั้นก็ถูกถอดไปด้วย
+--
+--  บันทึกไว้เผื่อวันหน้าต้องหาพิกัดบอสอีก จะได้ไม่ต้องเสียเวลาค้นซ้ำ
+--  ตารางศัตรู "ไม่มี" คีย์ .Model ตามที่ผมเคยเข้าใจผิด
+--  ของจริงคือ PrimaryPart (สำรองด้วย RenderPart) ซึ่ง enemyList ใช้อยู่แล้ว
+--  อยากได้พิกัดบอสเมื่อไหร่ก็กรอง enemyList เอาตัวที่ .boss เป็นจริงได้เลย
+
+local function bossOnField()
+    return #bossList() > 0
+end
+
+--  บอสหลักของโหมด ต่างจากบอสรายเวฟยังไง
+--
+--  ⚠ สองอย่างที่ดูเหมือนจะใช้แยกได้ แต่ใช้ไม่ได้จริง (ยืนยันจาก Debug TDS Boss Type)
+--      Type       ทุกตัวเป็น "Enemies" เหมือนกันหมด
+--      Modifiers  ทุกตัวมีแค่ Boss เหมือนกันหมด
+--
+--  ตัวที่แยกได้จริงคือ Stats.Moveset
+--  บอสหลักมีชุดท่าโจมตีของตัวเอง บอสรายเวฟไม่มีเลย
+--      Brute        Moveset = { Throw, Smash }   ← บอสหลักโหมดง่าย
+--      Normal Boss  ไม่มี Moveset
+--      Necromancer  ไม่มี Moveset
+--      Slow Boss    ไม่มี Moveset
+--  เป็นความต่างเชิงโครงสร้างจากข้อมูลเกมเอง ไม่ใช่การตั้งเกณฑ์เลือดเอาเอง
+--  จึงใช้ได้กับบอสหลักของโหมดอื่นด้วย ไม่ต้องมารู้ชื่อล่วงหน้าทีละตัว
+--
+--  HealthPerGamemode เป็นตัวช่วยยืนยันอีกชั้น มีเฉพาะบอสหลักเหมือนกัน
+--  เลือดไม่เอามาเป็นเกณฑ์เพราะเปลี่ยนตามโหมด
+--  (Brute โหมดง่าย 10000 แต่ Challenge Trials 120000 — ตั้งเลขตายตัวไม่ได้)
+--  "บอสตัวใหญ่สุดที่อยู่ในสนามตอนนี้"
+--
+--  ⚠ ผมลองสองเกณฑ์ก่อนหน้านี้ ผิดทั้งคู่ บันทึกไว้กันหลงทางซ้ำ
+--
+--  เกณฑ์ที่หนึ่ง Stats.Moveset — ผิด
+--    บอส 48 ตัวในฐานข้อมูลมีแค่ 8 ตัวที่มี Moveset
+--    และตัวที่มี Moveset ก็ไม่ได้เป็นบอสปิดโหมดทั้งหมด
+--    Void Swordmaster เป็นมินิบอสของ Hardcore แต่มีถึงสามสกิล
+--
+--  เกณฑ์ที่สอง Stats.Attributes ที่มี Enum.Modifier.Boss — ผิดเหมือนกัน
+--    ตอนแรกดูน่าเชื่อมาก Fallen King เขียนไว้ตรงๆ ว่า
+--        Attributes = { Enum.Modifier.Boss, Enum.Modifier.StunImmune }
+--    แต่พอไปดู Brute กับ Void Brute กลับเป็น
+--        Attributes = {}
+--    ทั้งสองตัวว่างเปล่า ทั้งที่ตอนอยู่ในสนามมีสถานะ Boss ติดตัวจริง
+--    แปลว่าธงในไฟล์กับสถานะตอนเล่นเป็นคนละเรื่อง
+--    ตัวที่ติดธงในไฟล์คือพวกที่เกิดมาเป็นบอสเสมอ ส่วนตัวอื่นเซิร์ฟเวอร์ติดให้ตอนเกิด
+--    ซึ่งเราอ่านไม่ได้ ตารางเวฟอยู่ฝั่งเซิร์ฟเวอร์อย่างเดียว
+--    (โฟลเดอร์ Difficulties ของทั้ง 21 โหมดมีแต่ชื่อกับหมวด ไม่มีข้อมูลเวฟ)
+--
+--  สรุปคือฝั่งไคลเอนต์ไม่มีทางรู้ว่าตัวไหนเป็น "บอสปิดโหมด" อย่างแน่นอน
+--  จึงเลิกพยายามแยก แล้วใช้เกณฑ์ที่วัดได้จริงและไม่มีทางผิดแทน
+--  คือ "ตัวที่เลือดเยอะที่สุดในบรรดาบอสที่อยู่ในสนามตอนนี้"
+--
+--  เกณฑ์นี้เป็นแค่ทางสำรองอยู่แล้ว ตัวตัดสินจริงคือชื่อที่จดตอนอัด
+--  สกิลนี้ยังติดคูลดาวน์อยู่กี่วินาที
+--
+--  ทำไมต้องมี  เกมบล็อกการกดสกิลตอนติดคูลดาวน์ตั้งแต่ฝั่งไคลเอนต์
+--  กดแล้วขึ้นข้อความแดงว่า "ability is on cooldown" แล้วจบ ไม่ส่งอะไรไปเซิร์ฟเวอร์เลย
+--  แต่มาโครยิงคำสั่งตรงเข้าเซิร์ฟเวอร์ ข้ามด่านนั้นไปทั้งดุ้น
+--  คำสั่งจึงหลุดออกไปเงียบๆ โดยไม่มีอะไรเตือน แล้วสกิลนั้นก็หายไปจากรอบนั้น
+--
+--  โครงของสโตร์ ยืนยันจากการรันจริง (Debug TDS Place Ability)
+--      AbilitiesStore.getState()[<โมเดลทาวเวอร์>][<ชื่อสกิลที่ตัดอักขระพิเศษออก>]
+--          = { deltaTime = <เวลาที่คูลดาวน์จบ>, maxDeltaTime = <ความยาวคูลดาวน์> }
+--  ตัวอย่างจริง  [Holiday] { CallOfArms = { deltaTime = 163.79, maxDeltaTime = 26.25 } }
+--
+--  ⚠ คีย์ชั้นนอกคือตัวโมเดล ไม่ใช่ชื่อ และ deltaTime ไม่ใช่ "เหลืออีกกี่วินาที"
+--  แต่เป็นเวลาสิ้นสุดในนาฬิกาของเซิร์ฟเวอร์ ต้องลบด้วย ServerTicks.getTime()
+--  สูตรนี้ลอกจาก Ability บรรทัด 97 ที่เกมใช้วาดวงคูลดาวน์บนจอ
+--      math.max(0, deltaTime - ServerTicks.getTime())
+local abilityStore, serverTicks = nil, nil
+
+local function abilityCooldown(m, name)
+    if not (m and name) then return 0 end
+
+    if abilityStore == nil then
+        local ok, mod = pcall(function()
+            return require(ReplicatedStorage.Client.Interfaces.Stores.Game.AbilitiesStore)
+        end)
+        abilityStore = (ok and type(mod) == "table") and mod or false
+    end
+    if serverTicks == nil then
+        local ok, mod = pcall(function()
+            return require(ReplicatedStorage.Shared.Modules.ServerTicks)
+        end)
+        serverTicks = (ok and type(mod) == "table") and mod or false
+    end
+    if not (abilityStore and serverTicks) then return 0 end
+
+    local ok, left = pcall(function()
+        local get = abilityStore.getState
+        if type(get) ~= "function" then return 0 end
+        local st = get()
+        if type(st) ~= "table" then return 0 end
+
+        local forTower = st[m]
+        if type(forTower) ~= "table" then return 0 end
+
+        --  ชื่อในสโตร์ตัดอักขระที่ไม่ใช่ตัวอักษรกับตัวเลขออกหมด
+        --  "Call Of Arms" กลายเป็น "CallOfArms"
+        local key  = name:gsub("[^%w]", "")
+        local slot = forTower[key]
+        if type(slot) ~= "table" then return 0 end
+
+        local ends = tonumber(slot.deltaTime)
+        local dur  = tonumber(slot.maxDeltaTime)
+        if not ends or not dur or dur <= 0 then return 0 end
+
+        local now = tonumber(serverTicks.getTime and serverTicks.getTime())
+        if not now then return 0 end
+
+        return math.max(0, ends - now)
+    end)
+
+    return (ok and tonumber(left)) or 0
+end
+
+local function biggestBoss()
+    local best, bestHp
+    for _, e in ipairs(bossList()) do
+        local ok, hp = pcall(function()
+            --  สคีมาไม่เหมือนกันทุกตัว Brute ใช้ MaxHealth ส่วน Void Brute ใช้ Health
+            return tonumber(e.MaxHealth) or tonumber(e.Health) or 0
+        end)
+        local v = (ok and hp) or 0
+        if not bestHp or v > bestHp then best, bestHp = e, v end
+    end
+    return best
+end
+
+local function isMainBoss(e)
+    if type(e) ~= "table" then return false end
+    return biggestBoss() == e
+end
+
+local function mainBossOnField()
+    for _, e in ipairs(bossList()) do
+        if isMainBoss(e) then return true end
+    end
+    return false
+end
+
+--  ศัตรูทุกตัวในสนาม พร้อมพิกัด
+--  ใช้ตอนเล็งสกิลใหม่ เพราะสกิลเล็งไม่ได้สนใจแค่บอส ฝูงมอบก็เป้าหมายได้
+local function enemyList()
+    local A = atoms()
+    if not A then return {} end
+
+    local atom = A.enemyReplicators
+    local ok, v = pcall(function()
+        return (type(atom) == "function") and atom() or atom
+    end)
+    if not (ok and type(v) == "table") then return {} end
+
+    local out = {}
+    for _, e in pairs(v) do
+        if type(e) == "table" then
+            local okP, p = pcall(function()
+                local part = e.PrimaryPart or e.RenderPart
+                if typeof(part) == "Instance" and part:IsA("BasePart") then
+                    return part.Position
+                end
+                return nil
+            end)
+            if okP and typeof(p) == "Vector3" then
+                local isB = false
+                pcall(function()
+                    isB = (e.Modifiers and e.Modifiers.Get
+                        and e.Modifiers:Get("Boss")) and true or false
+                end)
+                table.insert(out, {
+                    e    = e,
+                    pos  = p,
+                    boss = isB,
+                    main = false,   -- เติมทีหลัง ดูคำอธิบายข้างล่าง
+                    name = tostring(e.Name or "?"),
+                    --  สคีมาไม่เหมือนกันทุกตัว Brute ใช้ MaxHealth ส่วน Void Brute ใช้ Health
+                    hp   = tonumber(e.MaxHealth) or tonumber(e.Health) or 0,
+                })
+            end
+        end
+    end
+
+    --  ⚠ หาบอสตัวใหญ่สุดครั้งเดียวตอนท้าย ไม่ใช่ถามทีละตัวระหว่างวน
+    --
+    --  เดิมเขียน main = isMainBoss(e) ไว้ในลูป ซึ่ง isMainBoss ไปเรียก biggestBoss
+    --  แล้ว biggestBoss ก็ไล่รายชื่อบอสใหม่ทั้งชุดทุกครั้ง
+    --  ศัตรูห้าสิบตัวจึงกลายเป็นการอ่านอะตอมห้าสิบรอบต่อการเรียกหนึ่งครั้ง
+    --  และจุดนี้ถูกเรียกทุกครั้งที่เล็งสกิลใหม่ ผมทำพลาดเอง
+    --
+    --  ข้อมูลที่ต้องใช้อยู่ในมือครบแล้วตรงนี้ วนรอบเดียวก็ได้คำตอบ
+    local bigHp, bigIdx
+    for i, t in ipairs(out) do
+        if t.boss and (not bigHp or t.hp > bigHp) then bigHp, bigIdx = t.hp, i end
+    end
+    if bigIdx then out[bigIdx].main = true end
+
+    return out
+end
+
+--  จัดประเภทเป้าหมาย ใช้ทั้งตอนอัดและตอนเล่น จะได้ตรงกันเสมอ
+local function targetKind(t)
+    if not t then return "mob" end
+    if t.main then return "mainboss" end
+    if t.boss then return "boss" end
+    return "mob"
+end
+
+--  ศัตรูที่อยู่ใกล้จุดที่กำหนดที่สุด
+--  ตอนอัดใช้หาว่าผู้เล่นเล็งใส่ตัวไหน ตอนเล่นใช้หาว่าตอนนี้ควรเล็งใส่ตัวไหน
+--
+--  want รับได้สองแบบ
+--    ชื่อศัตรูตรงๆ เช่น "Brute"        ← แม่นที่สุด ใช้ตัวนี้ก่อนเสมอ
+--    หมวด "mainboss" / "boss" / "mob"  ← ทางสำรองตอนหาชื่อนั้นไม่เจอ
+local function nearestEnemy(pos, want)
+    if typeof(pos) ~= "Vector3" then return nil end
+    local best, bestD
+    for _, t in ipairs(enemyList()) do
+        local okKind = true
+        if want == "mainboss" then okKind = t.main
+        elseif want == "boss" then okKind = t.boss
+        elseif want == "mob" then okKind = true
+        elseif type(want) == "string" and want ~= "" then okKind = (t.name == want) end
+        if okKind then
+            local d = (t.pos - pos).Magnitude
+            if not bestD or d < bestD then best, bestD = t, d end
+        end
+    end
+    return best, bestD
+end
+
+-- ── ของใช้ในสนาม ─────────────────────────────────
+--
+--  คำสั่งครบสามท่อน ยืนยันจากการดักจริงและซอร์ส ConsumableController
+--      RE("Consumables", "Equip",   ชนิด, id)
+--      RE("Consumables", "Consume", ชนิด, { position, direction [, pathName, pathToEnd] })
+--      RE("Consumables", "Unequip", id)
+--
+--  id ไคลเอนต์สร้างเองด้วย HttpService:GenerateGUID(false) (ซอร์สบรรทัด 496)
+--  ไม่ใช่ของที่เซิร์ฟเวอร์แจกมา จึงสร้างเองได้เลย
+--
+--  pathName กับ pathToEnd มีเฉพาะตอนเล็งลงบนเส้นทาง
+--  ของอย่างธงที่วางบนพื้นเปล่าจะไม่มีสองตัวนี้ (เห็นชัดจากที่ดักได้)
+--  ในซอร์สมันมาจากตารางเดียวกัน ค่าที่เป็น nil ก็หายไปจากตารางเอง
+
+--  ⚠ pathToEnd ไม่ได้วัดจากจุดที่ใกล้ที่สุด แต่วัดจาก "ปลายของช่วงที่ยืนอยู่"
+--
+--  ตอนแรกผมใช้จุดที่ใกล้ที่สุด ได้ตรงสองในสามครั้ง ครั้งที่สามพลาด 1.529
+--      ยิงที่ z=-4.576  จุดใกล้สุดคือ #9 (z=-3.856) ห่าง 0.720
+--                      แต่เกมใช้ #10 (z=-5.384) ซึ่งห่างกว่าคือ 0.808
+--  ดูสามครั้งรวมกันแล้วกฎชัด เกมเอาจุดที่อยู่ "ข้างหน้า" เสมอ
+--      ยิงระหว่างจุด 2 กับ 3 → ใช้ค่าของจุด 3
+--      ยิงระหว่างจุด 3 กับ 4 → ใช้ค่าของจุด 4
+--      ยิงระหว่างจุด 9 กับ 10 → ใช้ค่าของจุด 10
+--  สูตรจึงเป็น  pathToEnd = PathDistance - FullDistances[ปลายช่วง]
+--  ใช้กฎนี้แล้วตรงทั้งสามครั้งพอดี ไม่เหลือส่วนต่างเลย
+local function pathsOfGame()
+    local gs = gameStateTable()
+    local out = {}
+    if not gs then return out end
+    pcall(function()
+        local p = gs.Paths
+        if type(p) ~= "table" then return end
+        for team, byIndex in pairs(p) do
+            if type(byIndex) == "table" then
+                for idx, path in pairs(byIndex) do
+                    if type(path) == "table" and type(path.Points) == "table" then
+                        table.insert(out, { team = team, name = idx, path = path })
                     end
                 end
             end
         end
-        return found
     end)
-    return (ok and type(out) == "table") and out or {}
+    return out
 end
 
-local function bossOnField()
-    if clientAtoms == nil then
-        local ok, mod = pcall(function()
-            return require(ReplicatedStorage.Shared.Modules.ClientAtoms)
-        end)
-        clientAtoms = (ok and type(mod) == "table") and mod or false
-    end
-    if not clientAtoms then return false end
+--  จุดบนเส้นทางที่ใกล้พิกัดนี้ที่สุด พร้อมตัวเลขที่ต้องส่งไปให้เซิร์ฟเวอร์
+local function pathInfoFor(pos)
+    if typeof(pos) ~= "Vector3" then return nil end
 
-    local ok, found = pcall(function()
-        local atom = clientAtoms.enemyReplicators
-        local reps = (type(atom) == "function") and atom() or atom
-        if type(reps) ~= "table" then return false end
+    local bestName, bestEnd, bestDist
+    for _, entry in ipairs(pathsOfGame()) do
+        local path  = entry.path
+        local pts   = path.Points
+        local full  = path.FullDistances
+        local total = tonumber(path.PathDistance)
+        if type(full) == "table" and total then
+            --  ไล่ทีละช่วง หาช่วงที่พิกัดนี้อยู่ใกล้ที่สุด
+            local i = 1
+            while pts[i] and pts[i + 1] do
+                local a, b = pts[i], pts[i + 1]
+                if typeof(a) == "Vector3" and typeof(b) == "Vector3" then
+                    --  ฉายลงบนช่วง แล้ววัดว่าห่างจากช่วงนั้นเท่าไหร่
+                    local seg = b - a
+                    local len2 = seg:Dot(seg)
+                    local t = 0
+                    if len2 > 0 then
+                        t = math.clamp((pos - a):Dot(seg) / len2, 0, 1)
+                    end
+                    local onSeg = a + seg * t
+                    local d = (pos - onSeg).Magnitude
 
-        for _, e in pairs(reps) do
-            local mods = type(e) == "table" and e.Modifiers
-            if mods and type(mods.Get) == "function" and mods:Get("Boss") then
-                return true
+                    if not bestDist or d < bestDist then
+                        bestDist = d
+                        bestName = entry.name
+                        --  ปลายของช่วงคือดัชนี i+1 ตามกฎที่ยืนยันมาแล้ว
+                        local walked = tonumber(full[i + 1])
+                        bestEnd = walked and (total - walked) or nil
+                    end
+                end
+                i = i + 1
             end
         end
-        return false
+    end
+
+    if not bestName then return nil end
+    return { pathName = bestName, pathToEnd = bestEnd, offPath = bestDist }
+end
+
+--  ยิงคำสั่งใช้ของหนึ่งชิ้น
+--
+--  ต้องครบสามท่อนเสมอ เกมเองก็ถอดออกทุกครั้งหลังใช้
+--  ถ้าไม่ถอด ช่องจะค้างว่ามีของถืออยู่แล้วกดชิ้นถัดไปไม่ได้
+local function fireItem(kind, pos, withPath)
+    if not (RE and kind) then return false end
+
+    local id = HttpService:GenerateGUID(false)
+
+    local data = {}
+    if typeof(pos) == "Vector3" then
+        data.position = pos
+
+        --  ทิศคำนวณจากกล้องไปหาจุดที่เล็ง เหมือนที่เกมทำ (ซอร์สบรรทัด 370)
+        pcall(function()
+            local cam = workspace.CurrentCamera
+            if cam then
+                data.direction = CFrame.lookAt(cam.CFrame.Position, pos).LookVector
+            end
+        end)
+
+        if withPath then
+            local info = pathInfoFor(pos)
+            if info and info.pathToEnd then
+                data.pathName  = info.pathName
+                data.pathToEnd = info.pathToEnd
+            end
+        end
+    end
+
+    local ok = pcall(function()
+        RE:FireServer("Consumables", "Equip", kind, id)
     end)
-    return ok and found or false
+    if not ok then return false end
+
+    task.wait(0.15)
+    pcall(function() RE:FireServer("Consumables", "Consume", kind, data) end)
+    task.wait(0.1)
+    pcall(function() RE:FireServer("Consumables", "Unequip", id) end)
+    return true
+end
+
+--  จุดที่ศัตรูกองกันหนาแน่นที่สุด
+--
+--  ไล่ดูทีละตัว นับว่ามีเพื่อนอยู่ในรัศมีกี่ตัว แล้วเอาตัวที่มีเพื่อนเยอะสุด
+--  ไม่ได้หาจุดกึ่งกลางของทั้งกลุ่ม เพราะกึ่งกลางอาจตกในที่ที่ไม่มีใครอยู่เลย
+--  ถ้าศัตรูแยกเป็นสองกลุ่มคนละฝั่ง กึ่งกลางจะไปอยู่ตรงกลางที่ว่างเปล่า
+local function densestSpot(radius)
+    radius = radius or 12
+
+    local list = enemyList()
+    if #list == 0 then return nil, 0 end
+
+    local bestPos, bestN
+    for _, a in ipairs(list) do
+        local n = 0
+        for _, b in ipairs(list) do
+            if (a.pos - b.pos).Magnitude <= radius then n = n + 1 end
+        end
+        if not bestN or n > bestN then bestPos, bestN = a.pos, n end
+    end
+    return bestPos, bestN or 0
+end
+
+--  จุดที่ทาวเวอร์ "ที่ทำงาน" กองกันหนาแน่นที่สุด
+--
+--  ใช้กับของอย่างธงที่บัฟทาวเวอร์ในรัศมี ไม่ใช่ทำดาเมจใส่ศัตรู
+--  วางกลางฝูงศัตรูจึงไม่ได้ประโยชน์อะไรเลย ต้องวางกลางกลุ่มทาวเวอร์ของเราแทน
+--
+--  ⚠ ต้องไม่นับฟาร์ม
+--  หลายคนวางฟาร์มเป็นกลุ่มก้อนแยกไว้มุมหนึ่งของแผนที่ ซึ่งมักเยอะกว่าตัวยิงด้วยซ้ำ
+--  ถ้านับรวม จุดที่หนาแน่นที่สุดจะไปตกกลางดงฟาร์มเกือบทุกครั้ง
+--  แล้วธงเพิ่มดาเมจก็ไปบัฟของที่ไม่ได้ยิงอะไรเลย เสียของฟรี
+--
+--  แยกฟาร์มด้วยรายได้ต่อรอบจากโมดูลเกม ไม่ได้ดูจากชื่อ
+--  เพราะเกมมีทาวเวอร์ทำเงินหลายตัวและเพิ่มใหม่ได้ตลอด
+local farmKindCache = {}
+
+local function isFarmKind(kind)
+    if type(kind) ~= "string" or kind == "" then return false end
+    local c = farmKindCache[kind]
+    if c ~= nil then return c end
+
+    local yes = false
+    pcall(function()
+        local d = towerDefaults(kind)
+        if type(d) ~= "table" then return end
+
+        --  ⚠ เดารายชื่อฟิลด์ให้แคบไว้ก่อน
+        --  ตอนแรกผมใส่ Cash กับ Money เข้าไปด้วย ซึ่งอันตรายมาก
+        --  ถ้าบังเอิญทาวเวอร์ทุกตัวมีฟิลด์ชื่อนั้น (เช่นเก็บราคาไว้) ทุกตัวจะกลายเป็นฟาร์ม
+        --  แล้วกลุ่มทาวเวอร์จะว่างเปล่า ธงก็ไม่มีวันถูกวางเลยสักครั้ง
+        --  พังเงียบแบบนี้หายากกว่าพังดังมาก จึงต้องเลือกฝั่งที่ปลอดภัยกว่า
+        local v = d.Income or d.CashPerWave
+        if type(v) == "number" and v > 0 then yes = true end
+    end)
+    --  อ่านจากโมดูลไม่ได้ ค่อยถอยไปดูชื่อเป็นทางสำรอง
+    if not yes and kind:lower():find("farm", 1, true) then yes = true end
+
+    farmKindCache[kind] = yes
+    return yes
+end
+
+local function towerCluster(radius)
+    radius = radius or 14
+
+    local f = towersFolder()
+    if not f then return nil, 0 end
+
+    --  ⚠ อ่านเองตรงนี้ ไม่เรียก tName กับ tPos
+    --  สองตัวนั้นประกาศอยู่ใต้ฟังก์ชันนี้ ถ้าเรียกจะได้ค่าว่างเพราะยังไม่มีตัวตน
+    --  ตอนที่ฟังก์ชันนี้ถูกสร้าง (Lua ผูกตัวแปรตอนสร้าง ไม่ใช่ตอนเรียก)
+    local pts, farmPts = {}, {}
+    for _, m in ipairs(f:GetChildren()) do
+        local ok, kind, p = pcall(function()
+            local r = m:FindFirstChild("TowerReplicator")
+            local n = r and r:GetAttribute("Name")
+            return n, m:GetPivot().Position
+        end)
+        if ok and kind and typeof(p) == "Vector3" then
+            if not isFarmKind(kind) then
+                table.insert(pts, p)
+            else
+                table.insert(farmPts, p)
+            end
+        end
+    end
+
+    --  มีแต่ฟาร์มล้วน ก็ใช้ฟาร์มไปก่อน
+    --  วางธงกลางดงฟาร์มยังดีกว่าไม่วางเลย และกรณีนี้เกิดได้จริงช่วงต้นเกม
+    --  ที่ผู้เล่นเร่งวางฟาร์มก่อนแล้วค่อยเอาตัวยิงลงทีหลัง
+    if #pts == 0 then pts = farmPts end
+    if #pts == 0 then return nil, 0 end
+
+    local bestPos, bestN
+    for _, a in ipairs(pts) do
+        local n = 0
+        for _, b in ipairs(pts) do
+            if (a - b).Magnitude <= radius then n = n + 1 end
+        end
+        if not bestN or n > bestN then bestPos, bestN = a, n end
+    end
+    return bestPos, bestN or 0
+end
+
+--  ของชิ้นนี้เป็นของบัฟทาวเวอร์หรือของทำดาเมจ
+--
+--  ยังไม่มีธงบอกตรงๆ ในข้อมูลที่อ่านได้ (โมดูลใน Content.Consumables
+--  ส่วนใหญ่เป็นตัวจัดการภาพ ไม่ใช่ตั้งค่า) จึงดูจากชื่อไปก่อน
+--  ถ้าเจอที่อยู่ของตั้งค่าจริงเมื่อไหร่ค่อยเปลี่ยนมาอ่านจากตรงนั้น
+local function isTowerBuffItem(kind)
+    if type(kind) ~= "string" then return false end
+    local low = kind:lower()
+    return low:find("flag", 1, true) ~= nil
+        or low:find("horn", 1, true) ~= nil
+        or low:find("drink", 1, true) ~= nil
+end
+
+--  เลือดฐานตอนนี้ กับเต็มเท่าไหร่
+local function baseHealth()
+    local gs = gameStateTable()
+    if gs then
+        local ok, cur, max = pcall(function()
+            return tonumber(gs.Health), tonumber(gs.MaxHealth)
+        end)
+        if ok and cur and max and max > 0 then return cur, max end
+    end
+
+    local st = ReplicatedStorage:FindFirstChild("State")
+    local h  = st and st:FindFirstChild("Health")
+    local c  = h and h:FindFirstChild("Current")
+    local m  = h and h:FindFirstChild("Max")
+    if c and m and tonumber(m.Value) and tonumber(m.Value) > 0 then
+        return tonumber(c.Value), tonumber(m.Value)
+    end
+    return nil, nil
+end
+
+--  ศัตรูชื่อนี้อยู่ในสนามไหม
+--
+--  ⚠ นี่คือเกณฑ์หลัก ไม่ใช่การจัดหมวด
+--  เพราะการแยก "บอสหลัก" ออกจาก "มินิบอส" ด้วยข้อมูลที่มีอยู่ยังเชื่อไม่ได้
+--  Moveset ใช้แยกไม่ได้จริง มินิบอสบางตัวก็มีสกิลของตัวเอง
+--  เช่น Void Swordmaster ของ Hardcore มีถึงสามสกิล ทั้งที่ไม่ใช่บอสปิดโหมด
+--
+--  แต่ชื่อไม่มีทางกำกวม ตอนอัดผู้เล่นเล็งใส่ Brute ตอนเล่นก็รอ Brute
+--  ไม่ต้องรู้เลยว่ามันเป็นบอสหลักหรือมินิบอส และใช้ได้กับทุกโหมดทันที
+--  แม้แต่โหมดที่ยังไม่เคยเก็บข้อมูลมาเลยก็ตาม
+local function enemyNamed(name)
+    if type(name) ~= "string" or name == "" then return false end
+    for _, t in ipairs(enemyList()) do
+        if t.name == name then return true end
+    end
+    return false
 end
 
 --  เมนูโหวตข้ามเวฟขึ้นหรือยัง
@@ -1169,37 +1928,16 @@ local function tRange(m)
     return base * (1 + buff / 100)
 end
 
---  บอสที่ใกล้ทาวเวอร์ตัวนี้ที่สุด ห่างเท่าไหร่ (คืน nil ถ้าไม่มีบอสหรืออ่านไม่ได้)
+--  ⚠ ถอด bossDistance กับ bossInRange ออกแล้ว
 --
---  วัดแบบราบ ตัดแกน Y ทิ้ง เพราะระยะของทาวเวอร์เป็นวงกลมบนพื้น ไม่ใช่ทรงกลม
---  บอสตัวสูงหรือตัวที่เดินบนสะพานจะได้ไม่ถูกนับว่าไกลกว่าความจริง
-local function bossDistance(m)
-    local r = rep(m)
-    local tp = r and r:GetAttribute("Position")
-    if typeof(tp) ~= "Vector3" then
-        local ok, pv = pcall(function() return m:GetPivot().Position end)
-        tp = ok and pv or nil
-    end
-    if typeof(tp) ~= "Vector3" then return nil end
-
-    local best
-    for _, bp in ipairs(bossPositions()) do
-        local dx, dz = bp.X - tp.X, bp.Z - tp.Z
-        local d = math.sqrt(dx * dx + dz * dz)
-        if not best or d < best then best = d end
-    end
-    return best
-end
-
---  บอสเข้าระยะของทาวเวอร์ตัวนี้แล้วหรือยัง
---  คืน nil = อ่านไม่ได้ (ไม่ใช่ "ยังไม่เข้า") ตัวเรียกจะได้แยกสองกรณีนี้ออกจากกัน
-local function bossInRange(m)
-    local rng = tRange(m)
-    if not rng then return nil end
-    local d = bossDistance(m)
-    if not d then return nil end
-    return d <= rng, d, rng
-end
+--  สองตัวนี้วัด "บอสเข้าระยะทาวเวอร์หรือยัง" ซึ่งเลิกใช้เป็นเงื่อนไขไปแล้ว
+--  เพราะค่า @Range ไม่ใช่ระยะยิงเสมอไป Pursuit อ่านได้ 8 ทั้งที่บินทั่วแผนที่
+--  และ Commander ระยะ 13 ก็ขึ้นว่านอกระยะทั้งที่ Brute ยืนห่างแค่ 15
+--  ตอนนี้ใช้ชื่อศัตรูที่จดตอนอัดเป็นเกณฑ์แทน ซึ่งไม่กำกวม
+--
+--  ตรวจแล้วว่าไม่มีใครเรียกทั้งสองตัว และ bossPositions ก็ถูกเรียกโดย
+--  bossDistance ตัวเดียวเท่านั้น จึงเป็นสายตายทั้งสาย ลบได้ทั้งชุด
+--  (bossList · bossOnField · isMainBoss · mainBossOnField ยังใช้อยู่ ไม่แตะ)
 
 --  ราคาอัปเกรดขั้นถัดไปของทาวเวอร์ตัวนี้ อ่านสดจากโมดูลเกม
 --
@@ -1208,12 +1946,114 @@ end
 --  ส่วนตัวเลขในโมดูลคือของที่เกมใช้จริง ไม่มีทางเพี้ยน
 --
 --  @GoldenPerks บอกว่าทาวเวอร์ตัวนี้เป็นสกิน Golden หรือเปล่า ซึ่งใช้คนละตารางราคา
-local function upgradeCost(m)
+--  ราคาอัปเกรดที่ต้องจ่ายจริง
+--
+--  ราคาในตารางเป็นแค่ราคาตั้ง ของจริงโดนคูณลดหลายชั้น
+--  สูตรนี้ลอกมาจากโมดูลของเกมตรงๆ (Upgrade บรรทัด 133)
+--
+--      v1 = base - (Discount or 0) / 100 * base
+--      if PriceScale then v1 = v1 * PriceScale.Value end
+--      return math.floor(v1 * (GameRules.Get("UpgradeCostMultiplier") or 1))
+--
+--  ที่ผ่านมาผมใช้ราคาตั้งเฉยๆ เลยรอเงินผิดยอดเสมอเมื่อมีบัฟส่วนลด
+--  (Commander / DJ Booth ให้ส่วนลด และบางโหมดตั้ง PriceScale ไว้ไม่เท่ากับหนึ่ง)
+--  รอเยอะเกินก็เสียเวลา รอน้อยเกินก็ยิงแล้วโดนปฏิเสธ
+local function upgradeCost(m, path)
     local r = rep(m)
     if not r then return nil end
+
     local costs = upgradeCosts(tName(m), r:GetAttribute("GoldenPerks") == true)
     if not costs then return nil end
-    return costs[tLevel(m) + 1]
+
+    local base = costs[tLevel(m) + 1]
+
+    --  ขั้นแยกสายคืนมาเป็นตาราง ต้องเลือกสายก่อน
+    --  รู้สายที่จะไป (มาโครจดไว้) ก็ใช้สายนั้น
+    --  ไม่รู้ก็เอาสายที่ถูกที่สุด เพื่อไม่ให้รอเงินเกินจำเป็นจนไม่ได้อัปเลย
+    if type(base) == "table" then
+        local pick = path and base[path] or nil
+        if not pick then
+            for _, c in pairs(base) do
+                if type(c) == "number" and (not pick or c < pick) then pick = c end
+            end
+        end
+        base = pick
+    end
+
+    if not base then return nil end     -- ตันแล้ว
+
+    local price = base
+
+    --  ส่วนลดเป็นเปอร์เซ็นต์
+    --
+    --  ⚠ ไม่ใช่ attribute อย่างที่ผมเดาไว้ตอนแรก
+    --  TowerBuffs บรรทัด 70 อ่านแบบนี้
+    --      v1 = p1:FindFirstChild("Discount")
+    --      if typeof(v1.Value) == "number" and 0 < v1.Value then ...
+    --  แปลว่ามันเป็นออบเจกต์ลูกที่มี .Value ไม่ใช่ค่าที่ติดมากับตัว
+    --
+    --  ⚠ รู้ที่อยู่จริงแล้ว มันแขวนอยู่ใต้ Display ของโมเดล
+    --
+    --  เดิมผมเดาสามที่แล้วไม่โดนสักที่ TowerBuffs บรรทัด 129 ถึง 133 เขียนไว้ว่า
+    --      local v2 = useChild(model, "Display")
+    --      local v3 = useTowerBuffs(v2)
+    --  แล้ว useTowerBuffs ค่อยไป FindFirstChild("Discount") บนตัวที่รับมา
+    --  แปลว่าเส้นทางเต็มคือ  model.Display.Discount.Value
+    --
+    --  หลักฐานว่ามันมีจริง จากบันทึกรอบล่าสุด Pursuit จ่ายจริงเท่ากับ
+    --  ราคาในโมดูลคูณ 0.9 เป๊ะทุกขั้นไม่มีพลาด
+    --      1750→1575   3000→2700   4750→4275
+    --      15000→13500 9500→8550   47500→42750  13500→12150
+    --  ส่วน Farm กับ Scout จ่ายเต็มราคา แปลว่าเป็นส่วนลดเฉพาะตัว ไม่ใช่ของทั้งสนาม
+    --  อ่านไม่เจอเมื่อไหร่ ราคาจะสูงเกินจริงหนึ่งในสิบ แล้วมาโครก็รอเงินที่ไม่ต้องใช้
+    --
+    --  ที่เหลือเก็บไว้เป็นทางสำรอง เผื่อเกมย้ายที่ในอัปเดตหน้า
+    pcall(function()
+        local d = 0
+
+        local function readFrom(box)
+            if not box then return end
+            local v = box:FindFirstChild("Discount")
+            if v and typeof(v.Value) == "number" and v.Value > 0 then
+                d = v.Value
+            end
+        end
+
+        readFrom(m:FindFirstChild("Display"))       -- ที่อยู่จริง ยืนยันจากซอร์สเกม
+        if d == 0 then readFrom(r) end              -- ใน TowerReplicator
+        if d == 0 then readFrom(m) end              -- ใต้ตัวโมเดลเอง
+        if d == 0 then readFrom(m:FindFirstChild("Buffs")) end
+
+        --  เผื่อเป็น attribute จริงในบางรุ่น อ่านไว้เป็นทางสุดท้าย
+        if d == 0 then d = tonumber(r:GetAttribute("Discount")) or 0 end
+
+        if d > 0 then price = price - d / 100 * price end
+    end)
+
+    --  ตัวคูณของด่าน อยู่ที่ ReplicatedStorage.State.PriceScale
+    pcall(function()
+        local st = ReplicatedStorage:FindFirstChild("State")
+        local ps = st and st:FindFirstChild("PriceScale")
+        local v  = ps and tonumber(ps.Value)
+        if v and v > 0 then price = price * v end
+    end)
+
+    --  ตัวคูณของโหมด
+    pcall(function()
+        local gr = ReplicatedStorage:FindFirstChild("Shared")
+        gr = gr and gr:FindFirstChild("Modules")
+        gr = gr and gr:FindFirstChild("GameRules")
+        if not (gr and gr:IsA("ModuleScript")) then return end
+
+        local mod = require(gr)
+        local get = type(mod) == "table" and mod.Get
+        if type(get) ~= "function" then return end
+
+        local mul = tonumber(get("UpgradeCostMultiplier"))
+        if mul and mul > 0 then price = price * mul end
+    end)
+
+    return math.floor(price)
 end
 
 --  หน้าสรุปผลตอนจบเกม
@@ -1298,7 +2138,7 @@ local function findNewTower(before, pos, wantName)
     local f = towersFolder()
     if not f then return nil end
 
-    local best, bestDist
+    local best, bestDist, fallback, fallbackN
     for _, m in ipairs(f:GetChildren()) do
         if isMine(m) and not modelRef[m] and not (before and before[m]) then
             if (not wantName) or tName(m) == wantName then
@@ -1309,10 +2149,28 @@ local function findNewTower(before, pos, wantName)
                 if d < 12 and (not bestDist or d < bestDist) then
                     best, bestDist = m, d
                 end
+
+                --  ทาวเวอร์บินขยับออกจากจุดวางทันที ระยะจึงไม่มีความหมาย
+                --  เก็บไว้เป็นตัวสำรอง แต่ต้องนับด้วยว่ามีกี่ตัวที่เข้าข่าย
+                fallback = fallback or m
+                fallbackN = (fallbackN or 0) + 1
             end
         end
     end
-    return best
+
+    if best then return best end
+
+    --  ⚠ ตัวสำรองใช้ได้เมื่อมีตัวเดียวเท่านั้น
+    --
+    --  ตัวสำรองมีไว้แก้กรณีทาวเวอร์บินที่ขยับออกจากจุดวางทันที
+    --  แต่ถ้ามีทาวเวอร์ใหม่ชื่อตรงกันหลายตัว การเดาว่าเป็นตัวไหนคือการโยนเหรียญ
+    --  เดาผิดแล้วเลขนั้นจะผูกกับทาวเวอร์ผิดตัวไปตลอดทั้งเกม
+    --  อัปเกรดทุกคำสั่งหลังจากนั้นก็ไปลงผิดตัว — เงินหมดไปกับตัวที่ไม่ได้ตั้งใจ
+    --
+    --  มีตัวเดียว = ไม่ต้องเดา ใช้ได้
+    --  มีหลายตัว = ไม่ผูก ปล่อยให้ recoverRef ไปหาจากตำแหน่งทีหลัง ซึ่งแม่นกว่า
+    if fallback and (fallbackN or 0) == 1 then return fallback end
+    return nil
 end
 
 --  ตามหาทาวเวอร์ของ ref ที่ยังจับคู่ไม่ได้ โดยดูจากตำแหน่งที่อัดไว้
@@ -1331,7 +2189,15 @@ local function recoverRef(ref)
     local f = towersFolder()
     if not f then return nil end
 
+    --  ระยะ 3 หน่วยแคบไปสำหรับทาวเวอร์ที่ขยับได้
+    --
+    --  Pursuit บินออกจากจุดวางตลอดเวลา ระยะเท่าไหร่ก็ไม่พอ
+    --  แต่จะเปิดกว้างให้ทุกตัวก็ไม่ได้ เพราะทาวเวอร์ที่วางชิดกันจะสลับกันเอง
+    --
+    --  ทางออก: กว้างเฉพาะตอนที่ไม่มีตัวไหนอยู่ในระยะแคบเลย
+    --  และต้องเหลือผู้เข้าข่ายตัวเดียว ไม่งั้นถือว่าเดาไม่ได้ ยอมไม่ผูกดีกว่าผูกผิด
     local best, bestDist
+    local far, farN
     for _, m in ipairs(f:GetChildren()) do
         if isMine(m) and not modelRef[m]
             and ((not want.name) or tName(m) == want.name) then
@@ -1340,8 +2206,12 @@ local function recoverRef(ref)
             if d <= 3 and (not bestDist or d < bestDist) then
                 best, bestDist = m, d
             end
+            far  = far or m
+            farN = (farN or 0) + 1
         end
     end
+
+    if not best and far and farN == 1 then best = far end
 
     if best then
         refModel[ref]  = best
@@ -1417,7 +2287,20 @@ local function cmdPlace(rotCF, pos, name)
     return RF:InvokeServer("Troops", "Place", { Rotation = rotCF, Position = pos }, name)
 end
 
-local function cmdUpgrade(m) return RF:InvokeServer("Troops", "Upgrade", "Set", { Troop = m }) end
+--  ⚠ ทาวเวอร์บางตัวอัปเกรดแบบแยกสาย ต้องบอกด้วยว่าจะไปสายไหน
+--
+--  เจอจากโมดูลของเกม (upgradeHandler บรรทัด 1141)
+--      Troops:InvokeServer("Upgrade", "Set", { Troop = ..., Path = <สาย> })
+--
+--  ที่ผ่านมาผมส่งแค่ Troop เพราะตอนดักเจอแต่ทาวเวอร์สายเดียว
+--  ทาวเวอร์แยกสายจึงถูกอัปไปตามค่าปริยายของเซิร์ฟเวอร์ ไม่ใช่สายที่ผู้เล่นเลือก
+--  ไม่ส่ง Path เลยยังใช้ได้กับทาวเวอร์สายเดียว จึงส่งเฉพาะตอนมีค่าจริง
+local function cmdUpgrade(m, path)
+    if path ~= nil then
+        return RF:InvokeServer("Troops", "Upgrade", "Set", { Troop = m, Path = path })
+    end
+    return RF:InvokeServer("Troops", "Upgrade", "Set", { Troop = m })
+end
 local function cmdSell(m)    return RF:InvokeServer("Troops", "Sell", { Troop = m }) end
 
 local function cmdTarget(m, mode)
@@ -1497,7 +2380,24 @@ local function writeMacro(m)
             slots     = m.slots,
             autoBuff  = m.autoBuff,
             loadout   = m.loadout,
-            actions   = m.actions,
+            --  ธงของรอบเล่นไม่ควรติดลงไฟล์ กรองออกก่อนเขียน
+            actions   = (function()
+                local out = {}
+                for i, act in ipairs(m.actions or {}) do
+                    if act.impossible == nil and act.impossibleWhy == nil then
+                        out[i] = act
+                    else
+                        local copy = {}
+                        for k, v in pairs(act) do
+                            if k ~= "impossible" and k ~= "impossibleWhy" then
+                                copy[k] = v
+                            end
+                        end
+                        out[i] = copy
+                    end
+                end
+                return out
+            end)(),
         }))
     end)
     if not ok then lastError = tostring(err) end
@@ -1675,6 +2575,50 @@ end
 -- ═══════════════════════════════════════════════════
 local function checkLoadout()
     if not macro then return true, T("NO_MACRO") end
+
+    --  เทียบด้วยชื่อทาวเวอร์ก่อนเสมอ แม่นกว่าเทียบราคาคนละชั้น
+    --
+    --  ⚠ วิธีเดิมเทียบราคาของแต่ละช่อง ซึ่งเป็นการเดาทางอ้อม
+    --  ทาวเวอร์คนละตัวราคาเท่ากันได้ (Scout กับ Sniper เคยชนกันมาแล้ว)
+    --  และราคายังขยับตามสกินกับส่วนลด ช่องเดิมทาวเวอร์เดิมจึงขึ้นว่าไม่ตรงได้
+    --
+    --  ตอนนี้มี EquippedTowers ที่บอกชื่อมาตรงๆ  { 1="Farm", 2="Scout", … }
+    --  เทียบกับ macro.slots ที่อัดไว้ได้เลย ไม่ต้องผ่านราคา
+    --  และบอกได้ด้วยว่าช่องไหนควรเป็นอะไรแต่กลายเป็นอะไร
+    --  ⚠ ดูแค่ว่า "มีครบไหม" ไม่ดูว่าอยู่ช่องไหน
+    --
+    --  รอบก่อนผมเทียบทีละช่อง แล้วมันฟ้องว่าไม่ตรงทั้งที่ทาวเวอร์ครบทุกตัว
+    --  แค่สลับช่องกัน เช่น DJ Booth ย้ายจากช่อง 3 ไปช่อง 5
+    --
+    --  ตำแหน่งช่องไม่มีผลจริง ตอนวางสคริปต์ส่งชื่อทาวเวอร์ไปให้เซิร์ฟเวอร์
+    --      RF("Troops", "Place", { Rotation = ..., Position = ... }, ชื่อ)
+    --  การกดเลือกช่องก่อนหน้านั้นเป็นแค่ภาพประกอบให้ดูเหมือนคนเล่นจริง
+    --  ถ้าไปบังคับให้ช่องตรงด้วย ก็เท่ากับสร้างเงื่อนไขที่ไม่จำเป็นขึ้นมาเอง
+    --  แล้วบล็อกการเล่นทั้งที่ไม่มีอะไรผิด
+    local live = equippedTowers()
+    local wantSet = {}
+    for _, name in pairs(macro.slots or {}) do
+        if type(name) == "string" and name ~= "" then wantSet[name] = true end
+    end
+    for _, name in ipairs(macro.towers or {}) do
+        if type(name) == "string" and name ~= "" then wantSet[name] = true end
+    end
+
+    if live and next(wantSet) then
+        local have = {}
+        for _, name in pairs(live) do have[name] = true end
+
+        local missing = {}
+        for name in pairs(wantSet) do
+            if not have[name] then table.insert(missing, name) end
+        end
+
+        table.sort(missing)
+        if #missing == 0 then return true, T("LO_OK") end
+        return false, T("LO_BAD") .. "\n" .. T("LO_MISSING", table.concat(missing, ", "))
+    end
+
+    --  มาโครเก่าที่ไม่มี macro.slots หรืออ่านของสดไม่ได้ ถอยไปเทียบราคาแบบเดิม
     if not macro.loadout then
         return true, T("NO_LOADOUT")
     end
@@ -1735,6 +2679,25 @@ oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
                 end
             elseif a[1] == "Hotbar" and a[2] == "Click" then
                 lastHotbar = tonumber(a[3])
+            end
+
+            --  ⚠ วิธีที่แน่นอน: อ่านคำตอบของเซิร์ฟเวอร์ตรงๆ
+            --
+            --  InvokeServer ตอบกลับมาว่าสำเร็จหรือไม่ ตอนอัดผมทิ้งคำตอบนั้นไปทั้งหมด
+            --  แล้วมานั่งเดาจากค่าที่เปลี่ยนในเกมแทน ซึ่งพลาดได้เสมอ
+            --  เน็ตช้า เกมค้าง หรือกดรัว ค่าก็มาถึงไม่ตรงจังหวะ
+            --
+            --  คำตอบของเซิร์ฟเวอร์ไม่มีทางผิด มันคือผู้ตัดสินตัวจริง
+            --  ต้องยิงคำสั่งต่อ "ก่อน" ถึงจะได้คำตอบ แล้วค่อยเข้าคิว
+            --  ห้ามเรียก namecall อะไรก่อนหน้านี้เด็ดขาด เมธอดที่ค้างอยู่จะโดนทับ
+            if recording and method == "InvokeServer" then
+                local r = table.pack(oldNamecall(self, ...))
+                a.reply  = r[1]
+                a.replied = true
+
+                qTail = qTail + 1
+                queue[qTail] = a
+                return table.unpack(r, 1, r.n)
             end
 
             if recording then
@@ -1806,16 +2769,29 @@ local function addAction(a)
 end
 
 --  เฝ้าว่าเวฟเปลี่ยนตอนไหน ระหว่างอัดเท่านั้น
+--
+--  ใช้ตัวนับถอยหลังช่วยเหมือนฝั่งเล่น จุดเริ่มเวฟจะได้ตรงกันทั้งสองฝั่ง
+--  ถ้าฝั่งอัดจดช้าไปครึ่งวินาทีแต่ฝั่งเล่นจดตรง จังหวะสกิลจะเลื่อนไปครึ่งวินาทีทันที
+--  ความคลาดเคลื่อนนี้สะสมได้ทุกเวฟ จึงต้องแก้ทั้งคู่ ไม่ใช่แก้ข้างเดียว
 local function watchWavesWhileRecording()
     task.spawn(function()
         local last = getWave()
         waveAt[last] = os.clock() - macro.t0
+
+        local lastLeft = waveTimeLeft()
+
         while recording do
-            local w = getWave()
+            local w    = getWave()
+            local left = waveTimeLeft()
+
             if w ~= last then
                 last = w
-                waveAt[w] = os.clock() - macro.t0
+                local at = os.clock() - macro.t0
+                if lastLeft and lastLeft <= 2 then at = at - lastLeft end
+                waveAt[w] = at
             end
+
+            lastLeft = left
             task.wait(0.2)
         end
     end)
@@ -1832,22 +2808,189 @@ end
 --  เสียเวลาลองซ้ำ แล้วไปกินจังหวะของคำสั่งข้างหลังที่มีหน้าต่างเวลาจำกัด
 --
 --  ดูจากผลที่เกิดขึ้นในเกมจริง ไม่ใช่จากคำสั่งที่ส่งไป
+--  ⚠ ห้ามเช็คครั้งเดียวแล้วตัดสิน
+--
+--  ของเดิมรอ 2.5 วินาทีแล้วดูทีเดียวจบ ผ่านก็เก็บ ไม่ผ่านก็ทิ้ง
+--  ปัญหาคือมันวัด "ผลมาถึงภายใน 2.5 วินาทีไหม" ไม่ใช่ "คำสั่งสำเร็จไหม"
+--  เน็ตช้า เกมค้างวินาทีเดียว หรือกดรัวหลายคำสั่งพร้อมกัน
+--  ผลจะมาถึงช้ากว่านั้นเป็นเรื่องปกติ แล้วคำสั่งที่สำเร็จจริงก็ถูกลบทิ้ง
+--  อาการที่เห็นคือ "อัดแล้วมาโครไม่จำการอัปเกรด"
+--
+--  เปลี่ยนเป็นคอยดูเรื่อยๆ จนกว่าจะเห็นผลหรือหมดเวลา
+--  สำเร็จเมื่อไหร่ก็จบทันที การยืดเวลารอจึงไม่ได้ทำให้อะไรช้าลงเลย
+--  ได้แต่ความทนต่อความหน่วง ซึ่งเป็นสิ่งที่ขาดอยู่
+--  กดอัปเกรดค้างอยู่กี่ครั้งต่อทาวเวอร์หนึ่งตัว
+local upPending = setmetatable({}, { __mode = "k" })
+
+--  เซิร์ฟเวอร์ตอบว่าอะไร
+--
+--  ผู้ตัดสินตัวจริงคือคำตอบนี้ ไม่ใช่ค่าที่เปลี่ยนในเกมซึ่งมาถึงไม่ตรงจังหวะ
+--  คืน true = สำเร็จแน่ · false = ถูกปฏิเสธแน่ · nil = ไม่รู้ ต้องไปดูผลในเกมต่อ
+local function replySays(a)
+    if not (a and a.replied) then return nil end
+
+    local r = a.reply
+    if r == true then return true end
+
+    --  ⚠ ไม่ตอบ ไม่เท่ากับ ปฏิเสธ
+    --
+    --  ของเดิมนับ nil เป็นการปฏิเสธ ซึ่งเข้มเกินไปมาก
+    --  จังหวะที่เกมกำลังยุ่งกับข้อความเตือนสีแดง คำตอบอาจมาไม่ทันหรือมาไม่ครบ
+    --  แล้วคำสั่งที่สำเร็จจริงก็โดนทิ้ง — ตรงกับอาการที่เจอ
+    --  อัปทาวเวอร์ตัวอื่นตอนข้อความแดงยังค้างอยู่แล้วตัวนับไม่ขยับ
+    --
+    --  ไม่ตอบ = ไม่รู้ ให้ไปดูผลในเกมต่อ ซึ่งเป็นทางเดิมที่ใช้ได้อยู่แล้ว
+    --  เก็บไว้ก่อนแล้วค่อยลบถ้าไม่เห็นผล ดีกว่าทิ้งทันทีแล้วเสียของจริง
+    if r == nil then return nil end
+
+    if r == false then return false end
+
+    --  ข้อความคือคำปฏิเสธเสมอ เกมส่งเหตุผลกลับมาเป็นข้อความ
+    --  เช่น "You need $118 more" หรือ "You can only place 10 Farm(s)!"
+    if type(r) == "string" then return r == "" and nil or false end
+
+    --  ตารางคือข้อมูลผลลัพธ์ แปลว่าทำสำเร็จ
+    if type(r) == "table" then return true end
+    return nil
+end
+
 local function verifyLater(owner, action, label, check, wait)
-    task.delay(wait or 2.5, function()
-        --  อัดรอบใหม่ไปแล้ว ของเก่าไม่เกี่ยวกันแล้ว
-        if macro ~= owner then return end
+    local deadline = wait or 8
 
-        local ok, effective = pcall(check)
-        if ok and effective then return end
+    task.spawn(function()
+        local until_ = os.clock() + deadline
 
-        for i = #owner.actions, 1, -1 do
-            if owner.actions[i] == action then
-                table.remove(owner.actions, i)
-                dropped = dropped + 1
-                break
+        while os.clock() < until_ do
+            --  อัดรอบใหม่ไปแล้ว ของเก่าไม่เกี่ยวกันแล้ว
+            if macro ~= owner then return end
+            if not recording then return end   -- หยุดอัดแล้ว อย่าไปลบของที่เก็บไว้
+
+            local ok, effective = pcall(check)
+            if ok and effective then return end
+
+            task.wait(0.15)
+        end
+
+        --  ⚠ หมดเวลาแล้วก็ไม่ลบ
+        --
+        --  นี่คือตัวสุดท้ายที่ยังทำให้คำสั่งหายหลังถูกนับไปแล้ว
+        --  (นับสด 108 แต่ไฟล์เหลือ 101 — เจ็ดตัวนั้นหายตรงนี้)
+        --
+        --  คำสั่งที่เกมปฏิเสธไม่เคยถูกนับตั้งแต่แรกอยู่แล้ว เพราะกรองจากคำตอบเซิร์ฟเวอร์
+        --  ที่เหลือคือคำสั่งที่ "เราอ่านผลไม่ทัน" ซึ่งไม่ใช่ความผิดของคำสั่ง
+        --  ระดับกับยอดเงินมาถึงช้าได้ ทาวเวอร์อาจถูกขายไปก่อน หรือถูกแทนที่
+        --
+        --  เก็บเกินไว้ ตอนเล่นแค่ลองแล้วข้ามไป เสียเวลาไม่กี่วินาที
+        --  ลบผิดคือเสียถาวร กู้ไม่ได้ และทำให้คำสั่งข้างหลังที่อ้างถึงมันพังตาม
+        --
+        --  ตัวนี้จึงเหลือหน้าที่เดียว: เฝ้าดูเฉยๆ ไม่ตัดสินอะไรอีกแล้ว
+    end)
+end
+
+--  รับทาวเวอร์ที่ยังจับคู่ไม่ได้เข้าระบบ
+--
+--  ⚠ นี่คือจุดที่ทำให้คำสั่งหายไปเงียบๆ ทั้งไฟล์
+--
+--  ทุกคำสั่งที่อ้างถึงทาวเวอร์ (อัปเกรด ตัวเลือก โหมดเล็ง ขาย สกิล)
+--  ขึ้นต้นด้วย "ไม่รู้จักทาวเวอร์ตัวนี้ ข้าม" โดยไม่แจ้งอะไรเลย
+--  ทาวเวอร์ตัวไหนจับคู่พลาดตอนวาง คำสั่งของมันทั้งชีวิตก็หายหมด
+--
+--  จับคู่พลาดได้จากหลายเหตุ — ทาวเวอร์บินขยับทันที วางรัวจนสลับตัว
+--  พิกัดมาไม่ทัน หรือจังหวะที่เกมกำลังขึ้นข้อความเตือนค้างอยู่
+--
+--  แทนที่จะทิ้ง ให้รับเข้าระบบตรงนั้นเลย พร้อมจำตำแหน่งปัจจุบันไว้
+--  ตอนเล่นซ้ำจะได้ตามหาเจอด้วยตำแหน่ง เหมือนที่ recoverRef ทำกับทาวเวอร์ที่วางเอง
+--  คืนสองค่า: หมายเลข ref กับ "ต้องติดตำแหน่งไปด้วยไหม"
+--
+--  ⚠ ref ที่รับเข้าระบบกลางคันต้องพกตำแหน่งไปกับคำสั่งเสมอ
+--
+--  รอบก่อนผมเก็บตำแหน่งไว้ใน refPos ซึ่งเป็นตารางในหน่วยความจำ ไม่ได้ลงไฟล์
+--  ตอนเล่นซ้ำ refPos ถูกสร้างใหม่จาก "คำสั่งวาง" เท่านั้น
+--  ref ที่ไม่มีคำสั่งวางคู่กันจึงไม่มีตำแหน่ง หาทาวเวอร์ไม่เจอ
+--  แล้วคำสั่งนั้นก็ไปลงกับทาวเวอร์ผิดตัวหรือถูกข้ามไป — มาโครมั่วทั้งไฟล์
+--  ติดตำแหน่งที่รับเข้าระบบลงในคำสั่ง เพื่อให้รอดไปถึงไฟล์
+local function withAdopt(act, adopt)
+    if adopt then
+        act.at     = adopt.at
+        act.atName = adopt.atName
+    end
+    return act
+end
+
+local function ensureRef(m)
+    if not m then return nil end
+
+    local r = modelRef[m]
+    if r then return r, nil end
+
+    --  ⚠ ห้ามรับเข้าระบบถ้ามีคำสั่งวางรอจับคู่อยู่
+    --
+    --  ทาวเวอร์ที่เพิ่งวางจะรอจับคู่อยู่ในคิวสักครู่
+    --  ถ้ารีบให้เลขใหม่ตรงนี้ พอคิวจับคู่สำเร็จมันจะทับเลขทันที
+    --  ผลคือคำสั่งอัปเกรดชี้ไปที่เลขที่ไม่มีใครใช้ แล้วมาโครก็ไปลงผิดตัว
+    --  รอให้คิวจัดการก่อน ค่อยพิจารณารับเข้าระบบ
+    --  ⚠ ห้ามคืน nil ตรงนี้เด็ดขาด
+    --
+    --  ของเดิมเจอคำสั่งวางที่รอจับคู่อยู่ใกล้ๆ แล้วคืน nil
+    --  ผู้เรียกทุกตัวเขียนว่า "ไม่มีเลข = ข้าม" คำสั่งนั้นจึงหายเงียบๆ
+    --  อาการคือกดอัปเกรดแล้วตัวนับไม่ขยับแบบสุ่มๆ ทั้งที่อัปสำเร็จ
+    --  เกิดตอนอัปทาวเวอร์ที่อยู่ใกล้ตัวที่เพิ่งวาง ซึ่งเป็นเรื่องปกติมาก
+    --
+    --  ถ้ามีคำสั่งวางรออยู่ตรงนั้น แปลว่ามันคือทาวเวอร์ตัวเดียวกันนั่นแหละ
+    --  ยึดเลขของคำสั่งวางนั้นมาใช้เลย ดีกว่าสร้างเลขใหม่ให้ซ้อนกัน
+    --  และดีกว่าทิ้งคำสั่งไปเฉยๆ อย่างที่ทำอยู่
+    local p = tPos(m)
+    if p then
+        local best, bestD, bestI
+        for i, pp in ipairs(pendingPlaces) do
+            if pp.pos then
+                local d = (p - pp.pos).Magnitude
+                if d < 8 and (not bestD or d < bestD) then
+                    best, bestD, bestI = pp, d, i
+                end
             end
         end
-    end)
+
+        if best then
+            local ref = best.action.ref
+            table.remove(pendingPlaces, bestI)
+            refModel[ref] = m
+            modelRef[m]   = ref
+            best.action.cost = tSpent(m)
+            return ref, nil
+        end
+    end
+
+    refCount = refCount + 1
+    r = refCount
+
+    refModel[r] = m
+    modelRef[m] = r
+
+    local p = tPos(m)
+    if p then
+        refPos[r] = { pos = p, name = tName(m) }
+        --  ส่งกลับให้ผู้เรียกติดลงไปในคำสั่ง จะได้รอดไปถึงไฟล์
+        return r, { at = { p.X, p.Y, p.Z }, atName = tName(m) }
+    end
+    return r, nil
+end
+
+--  หาตารางข้อมูลของคำสั่ง ไม่ยึดว่าต้องอยู่ช่องที่สี่
+--
+--  ⚠ เกมยิงคำสั่งเดียวกันได้หลายทาง และตำแหน่งอาร์กิวเมนต์ไม่เท่ากัน
+--      RF("Troops", "Upgrade", "Set", { Troop = ... })      ← ทางที่เราดักเจอตอนแรก
+--      Channel("Troops"):invokeServer("Upgrade", "Set", {...})  ← ทางที่โมดูลเกมใช้
+--  ถ้ายึดช่องที่สี่ตายตัว ทางไหนที่วางอาร์กิวเมนต์เหลื่อมไปหนึ่งช่องจะอ่านไม่เจอ
+--  แล้วคำสั่งนั้นก็หายเงียบๆ แบบสุ่ม ซึ่งตรงกับอาการ "บางตัวนับบางตัวไม่นับ"
+local function findTroopTable(a)
+    for i = 3, math.min(a.n or 6, 6) do
+        local v = a[i]
+        if type(v) == "table" and typeof(v.Troop) == "Instance" then
+            return v
+        end
+    end
+    return nil
 end
 
 local function handleCommand(a)
@@ -1858,6 +3001,44 @@ local function handleCommand(a)
     --  จำช่องกับสกินที่กดล่าสุด เอาไว้เติมให้คำสั่งวางที่ตามมา
     if ns == "Hotbar" and act == "Click" then lastSlot = a[3] return end
     if ns == "Streaming" and act == "SelectTower" then lastSkin = a[4] return end
+
+    --  ของใช้ในสนาม
+    --
+    --  จดเฉพาะท่อน Consume ท่อนเดียว
+    --  Equip กับ Unequip เป็นพิธีการที่ต้องทำครบชุดตอนยิงจริงอยู่แล้ว
+    --  และ id ก็สร้างใหม่ทุกครั้ง จดไว้ก็ใช้ซ้ำไม่ได้
+    --
+    --  เก็บพิกัดที่ยิงไว้ด้วย แต่ตอนเล่นซ้ำจะเล็งใหม่ตามสถานการณ์จริง
+    --  เหตุผลเดียวกับสกิลของ Pursuit — ยิงพิกัดเดิมคือยิงไปที่ที่ศัตรูเคยอยู่
+    if ns == "Consumables" and act == "Consume" then
+        local kind = a[3]
+        local d    = type(a[4]) == "table" and a[4] or {}
+        if type(kind) ~= "string" or kind == "" then return end
+
+        local pos = nil
+        if typeof(d.position) == "Vector3" then pos = d.position end
+
+        local item = {
+            type = "item",
+            kind = kind,
+            pos  = pos and { pos.X, pos.Y, pos.Z } or nil,
+            --  จดว่าตอนนั้นส่งข้อมูลเส้นทางไปด้วยไหม
+            --  ของที่วางบนพื้นเปล่าอย่างธงจะไม่มีสองตัวนี้ ต้องเล่นซ้ำให้เหมือนกัน
+            onPath = (d.pathName ~= nil and d.pathToEnd ~= nil) or nil,
+        }
+
+        --  ตอนยิงมีอะไรอยู่ตรงนั้น เอาไว้ใช้เล็งใหม่รอบหน้า
+        if pos then
+            local t = nearestEnemy(pos)
+            if t then
+                item.aim  = targetKind(t)
+                item.aimN = t.name
+            end
+        end
+
+        addAction(withAdopt(item, nil))
+        return
+    end
 
     if ns == "Voting" and act == "Skip" then
         --  หนึ่งเวฟโหวตข้ามได้ครั้งเดียว การกดซ้ำคือการยกเลิกโหวตของตัวเอง
@@ -1902,46 +3083,140 @@ local function handleCommand(a)
 
         if lastSlot and name then macro.slots[tostring(lastSlot)] = name end
 
+        --  เซิร์ฟเวอร์ปฏิเสธมาแล้ว ไม่ต้องอัด
+        if replySays(a) == false then
+            for i = #macro.actions, 1, -1 do
+                if macro.actions[i] == action then
+                    table.remove(macro.actions, i)
+                    dropped = dropped + 1
+                    break
+                end
+            end
+            return
+        end
+
         --  ราคาจริงต้องรอทาวเวอร์โผล่ก่อนถึงจะอ่าน @TotalSpent ได้
         table.insert(pendingPlaces,
             { action = action, pos = d.Position, at = os.clock() })
 
         --  ไม่มีทาวเวอร์โผล่ = เกมปฏิเสธ (เช่นวางเกินลิมิต หรือจุดนั้นวางไม่ได้)
         local ref = action.ref
-        verifyLater(macro, action, ("Place %s"):format(tostring(name)), function()
-            return refModel[ref] ~= nil
-        end, 3)
+        --  ⚠ เซิร์ฟเวอร์บอกว่าสำเร็จแล้ว ห้ามลบเด็ดขาด
+        --
+        --  นี่คือต้นเหตุที่คำสั่งหายไปครึ่งไฟล์
+        --  ผมยังตัดสินว่า "วางสำเร็จไหม" จากการหาโมเดลให้เจอ
+        --  ทั้งที่เซิร์ฟเวอร์ตอบมาแล้วว่าสำเร็จ
+        --
+        --  การหาโมเดลพลาดได้หลายทางโดยที่การวางสำเร็จจริง
+        --    ทาวเวอร์บิน (Pursuit) บินออกจากจุดวางทันที ระยะเกิน 12 หน่วย
+        --    วางรัวๆ หลายตัว จับคู่สลับกันจนเหลือตัวที่ไม่มีใครจับ
+        --    พิกัดของทาวเวอร์ยังมาไม่ถึงตอนที่เราไปอ่าน
+        --
+        --  การจับคู่โมเดลมีไว้เพื่อให้คำสั่งอัปเกรดรู้ว่าจะอัปตัวไหน
+        --  จับไม่ได้ก็แค่ให้ตอนเล่นไปตามหาเอาจากตำแหน่งที่อัดไว้ (recoverRef ทำอยู่แล้ว)
+        --  ไม่ใช่เหตุผลที่จะลบคำสั่งที่สำเร็จจริงทิ้ง
+        --  ⚠ เลิกลบคำสั่งวางจากการหาโมเดลไม่เจอ
+        --
+        --  ไฟล์จริงพิสูจน์แล้วว่าวิธีนี้ผิด
+        --  วางฟาร์มสองตัวใกล้กัน จับคู่ได้ตัวเดียว อีกตัวถูกลบทั้งที่วางสำเร็จ
+        --  แล้วอัปเกรดของมันต้องไปรับเข้าระบบใหม่เป็น ref ที่ไม่มีคำสั่งวางคู่กัน
+        --
+        --  การจับคู่โมเดลมีไว้ให้คำสั่งอัปเกรดรู้ว่าจะอัปตัวไหนเท่านั้น
+        --  จับไม่ได้ = เราไม่รู้ ไม่ได้แปลว่าเกมไม่ได้วาง
+        --  และคำสั่งวางพกตำแหน่งของตัวเองไปด้วยอยู่แล้ว
+        --  ตอนเล่นซ้ำจึงตามหาทาวเวอร์เจอได้เองผ่าน recoverRef
+        --
+        --  เก็บคำสั่งที่วางไม่ติดจริงๆ ไว้เสียเวลาตอนเล่นไม่กี่วินาที
+        --  แต่ลบคำสั่งที่วางสำเร็จทิ้ง ทำให้ทั้งไฟล์ใช้ไม่ได้ — คนละน้ำหนักกัน
+        --
+        --  ที่ยังลบอยู่คือกรณีเดียว: เซิร์ฟเวอร์บอกปฏิเสธมาตรงๆ
+        --  ซึ่งจัดการไปแล้วด้านบนก่อนจะมาถึงบรรทัดนี้
 
     elseif act == "Upgrade" then
-        local m = type(a[4]) == "table" and a[4].Troop
-        local r = m and modelRef[m]
-        if not r then return end    -- ไม่ใช่ทาวเวอร์ที่มาโครนี้วางไว้ ข้าม
+        local d0 = findTroopTable(a)
+        local m = d0 and d0.Troop
+        --  ไม่รู้จักก็รับเข้าระบบ อย่าทิ้ง (ดูคำอธิบายที่ ensureRef)
+        local r, adopt = nil, nil
+        if m then r, adopt = ensureRef(m) end
+        if not r then return end
 
         --  ราคาอัปเกรดวัดจาก @TotalSpent ที่เพิ่มขึ้น แม่นกว่าอ่านเงินบนจอ
         --  เพราะเงินอาจขยับจากรายได้ของ Farm พร้อมกันพอดี
+        --  ⚠ เซิร์ฟเวอร์ปฏิเสธมาแล้ว ไม่ต้องอัดตั้งแต่แรก
+        --  เงินไม่พอ อัปตัน หรือชนเงื่อนไขอะไรก็ตาม รู้ผลตรงนี้เลย
+        --  ไม่ต้องอัดลงไปก่อนแล้วมานั่งลุ้นว่าจะโดนลบทีหลังไหม
+        local said = replySays(a)
+        if said == false then return end
+
+        --  เก็บสายที่ผู้เล่นเลือกไว้ด้วย ทาวเวอร์สายเดียวจะไม่มีค่านี้
+        --
+        --  โมดูล Upgrades ของเกมบอกไว้ว่า path ที่ไม่เกินศูนย์คือ "ไม่มีสาย"
+        --      if not u9.path then path = nil elseif 0 >= u9.path then path = nil end
+        --  ยึดกติกาเดียวกัน จะได้ไม่เผลอส่งเลขศูนย์ไปให้เซิร์ฟเวอร์ตีความเอง
+        local path = d0 and d0.Path
+        if type(path) == "number" and path <= 0 then path = nil end
+
         local spent0, lv0 = tSpent(m), tLevel(m)
-        local up = addAction({ type = "upgrade", ref = r, cost = 0 })
+        local up = addAction(withAdopt({ type = "upgrade", ref = r, cost = 0, path = path }, adopt))
         trackUpgradeCost(m, up)
 
-        --  ไม่มีอะไรขยับ = เงินไม่พอ หรืออัปจนสุดทางแล้ว
+        --  เซิร์ฟเวอร์ยืนยันว่าสำเร็จแล้ว เก็บไว้เลย ไม่ต้องตรวจซ้ำ
+        --  นี่คือจุดที่ทำให้ "กดรัวแล้วหลุด" หายไปทั้งหมด
+        --  เพราะไม่ต้องพึ่งจังหวะการมาถึงของค่าในเกมอีกต่อไป
+        if said == true then
+            upPending[m] = nil
+            return
+        end
+
+        --  ⚠ กดรัวหลายครั้งต้องนับเป็นรายครั้ง
+        --
+        --  ของเดิมทุกคำสั่งเทียบกับ "ระดับตอนที่ตัวเองถูกกด"
+        --  กดรัวสามครั้งในเสี้ยววินาที ทั้งสามจะจับค่าเดิมเหมือนกันหมด
+        --  พอขึ้นไปหนึ่งขั้น ทั้งสามคำสั่งก็ผ่านหมด ทั้งที่สำเร็จจริงแค่ครั้งเดียว
+        --  หรือกลับกัน ถ้าเซิร์ฟเวอร์ตอบช้ากว่าที่กด ก็โดนลบทิ้งทั้งชุด
+        --
+        --  จึงจองลำดับไว้ล่วงหน้า คำสั่งที่ n ต้องเห็นระดับขึ้นถึง lv0 + n
+        --  ตรงกับความเป็นจริงว่ากดกี่ครั้งต้องขึ้นกี่ขั้น
+        upPending[m] = (upPending[m] or 0) + 1
+        local wantLv = lv0 + upPending[m]
+
+        --  ระดับตันแล้วก็ดูที่ยอดเงินที่จ่ายแทน
+        --  บางทาวเวอร์อัปฟรีจากบัฟส่วนลด ระดับขึ้นแต่ยอดไม่ขยับ จึงต้องดูทั้งสองทาง
+        --  ⚠ ไม่ลบจากการอ่านผลไม่ทันเหมือนกัน
+        --
+        --  ระดับกับยอดเงินของทาวเวอร์มาถึงช้าได้ โดยเฉพาะตอนกดรัวหรือเกมค้าง
+        --  ลบไปแล้วกู้ไม่ได้ ส่วนการเก็บคำสั่งเกินไว้ ตอนเล่นแค่ลองแล้วข้าม
+        --  ปล่อยให้เซิร์ฟเวอร์เป็นคนบอกว่าปฏิเสธเท่านั้น ซึ่งเช็คไปแล้วด้านบน
+        --
+        --  ยังตรวจอยู่ แต่ให้เวลานานขึ้นมาก และไม่ลบถ้าไม่แน่ใจ
         verifyLater(macro, up, "Upgrade", function()
-            return tSpent(m) > spent0 or tLevel(m) > lv0
+            return tLevel(m) >= wantLv or tSpent(m) > spent0
+                or tLevel(m) > lv0      -- ขึ้นไปแล้วแม้ไม่ถึงเป้าที่จอง ก็ถือว่าใช่
+        end, 15)
+
+        --  ปล่อยคิวคืนเมื่อผลมาถึงแล้ว ไม่งั้นการกดครั้งถัดไปจะตั้งเป้าสูงเกินจริง
+        task.delay(9, function()
+            if upPending[m] then
+                upPending[m] = upPending[m] - 1
+                if upPending[m] <= 0 then upPending[m] = nil end
+            end
         end)
 
     elseif act == "Option" then
-        local d = type(a[4]) == "table" and a[4]
+        local d = findTroopTable(a)
         local m = d and d.Troop
-        local r = m and modelRef[m]
+        local r, adopt = nil, nil
+        if m then r, adopt = ensureRef(m) end
         if not r or not d.Name then return end
 
         local rep0 = rep(m)
         local before = rep0 and rep0:GetAttribute("Options")
-        local opt = addAction({
+        local opt = addAction(withAdopt({
             type  = "option",
             ref   = r,
             name  = tostring(d.Name),
             value = packValue(d.Value),
-        })
+        }, adopt))
 
         verifyLater(macro, opt, ("Option %s"):format(tostring(d.Name)), function()
             local r2 = rep(m)
@@ -1949,13 +3224,14 @@ local function handleCommand(a)
         end)
 
     elseif act == "Target" then
-        local d = type(a[4]) == "table" and a[4]
+        local d = findTroopTable(a)
         local m = d and d.Troop
-        local r = m and modelRef[m]
+        local r, adopt = nil, nil
+        if m then r, adopt = ensureRef(m) end
         if not r or not d.Target then return end
 
         local before = tTargetMode(m)
-        local tg = addAction({ type = "target", ref = r, mode = tostring(d.Target) })
+        local tg = addAction(withAdopt({ type = "target", ref = r, mode = tostring(d.Target) }, adopt))
 
         verifyLater(macro, tg, ("Targeting %s"):format(tostring(d.Target)), function()
             return tTargetMode(m) ~= before
@@ -1963,18 +3239,35 @@ local function handleCommand(a)
 
     elseif act == "Sell" then
         local m = type(a[3]) == "table" and a[3].Troop
-        local r = m and modelRef[m]
+        --  ไม่รู้จักก็รับเข้าระบบ อย่าทิ้ง (ดูคำอธิบายที่ ensureRef)
+        local r, adopt = nil, nil
+        if m then r, adopt = ensureRef(m) end
         if not r then return end
-        local sell = addAction({ type = "sell", ref = r })
+        local sell = addAction(withAdopt({ type = "sell", ref = r }, adopt))
+
+        local saidSell = replySays(a)
+        if saidSell == false then
+            for i = #macro.actions, 1, -1 do
+                if macro.actions[i] == sell then
+                    table.remove(macro.actions, i)
+                    dropped = dropped + 1
+                    break
+                end
+            end
+            return
+        end
+        --  เซิร์ฟเวอร์ยืนยันแล้ว ไม่ต้องตรวจซ้ำ
+        if saidSell == true then return end
 
         verifyLater(macro, sell, "Sell", function()
             return m.Parent == nil
         end)
 
     elseif act == "Abilities" then
-        local d = type(a[4]) == "table" and a[4]
+        local d = findTroopTable(a)
         local m = d and d.Troop
-        local r = m and modelRef[m]
+        local r, adopt = nil, nil
+        if m then r, adopt = ensureRef(m) end
         if not r or not d.Name then return end
         --  จดตัวเลือกที่ตั้งไว้ตอนกด
         --
@@ -1987,17 +3280,51 @@ local function handleCommand(a)
         local opts = rep0 and rep0:GetAttribute("Options")
         if type(opts) ~= "string" or opts == "" or opts == "[]" then opts = nil end
 
-        --  จดว่าตอนกดมีบอสอยู่ในสนามไหม
-        --  ถ้ามี แปลว่าผู้เล่นตั้งใจกดตอนบอสออก ซึ่งเป็นจังหวะที่แม่นกว่าการนับวินาที
-        --  เพราะรอบหน้าบอสอาจออกช้าหรือเร็วกว่าเดิมตามความเร็วที่เคลียร์เวฟ
-        addAction({
+        --  สกิลมีสองพันธุ์ แยกกันที่ Data ไม่ใช่ที่ชื่อทาวเวอร์
+        --
+        --  ⚠ เดิมจดแค่ "ตอนกดมีบอสในสนามไหม" ซึ่งผิดทั้งสองทาง
+        --    สกิลบัฟอย่าง Call Of Arms ของ Commander ผู้เล่นกดทุก 12 วินาทีตลอดเกม
+        --    บังเอิญบอสอยู่ในสนามพอดีก็ถูกจดว่าผูกกับบอส แล้วรอบหน้าไปนั่งรอบอสเปล่าๆ
+        --    ส่วนสกิลเล็งอย่าง Patrol ของ Pursuit ผู้เล่นกดใส่ฝูงมอบก็ได้ ไม่มีบอสเลย
+        --
+        --  ความต่างจริงอยู่ที่ Data (ยืนยันจาก Debug TDS Boss Type)
+        --    Call Of Arms   Data = {}                    บัฟรอบตัว ไม่ต้องเล็ง
+        --    Drop The Beat  Data = {}                    เหมือนกัน
+        --    Patrol         Data = { position = Vector3 } ผู้เล่นชี้จุดให้บินไปยิง
+        --  เป็นข้อมูลจากตัวเกม ไม่ต้องมาไล่จดชื่อทาวเวอร์เองทีละตัว
+        --  สกิลเล็งตัวอื่นที่ยังไม่เคยเจอก็เข้าเกณฑ์เดียวกันอัตโนมัติ
+        local packed = packValue(d.Data) or {}
+        local aimPos = nil
+        pcall(function()
+            local dp = d.Data and d.Data.position
+            if typeof(dp) == "Vector3" then aimPos = dp end
+        end)
+
+        local act = {
             type = "ability",
             ref  = r,
             name = d.Name,
-            data = packValue(d.Data) or {},
-            boss = bossOnField() or nil,
+            data = packed,
             opts = opts,
-        })
+        }
+
+        if aimPos then
+            --  ผู้เล่นเล็งใส่อะไร ดูจากตัวที่อยู่ใกล้จุดที่ชี้ที่สุด
+            --
+            --  จากบันทึกจริง ผู้เล่นเล็งนำหน้าเป้าหมายราวห้าสตัดเสมอ
+            --  เพราะศัตรูเดินอยู่ กว่าเครื่องบินจะไปถึงมันก็ขยับไปแล้ว
+            --  จดระยะนำไว้ด้วย รอบหน้าจะได้เล็งนำเท่ากัน
+            local t, dist = nearestEnemy(aimPos)
+            act.aim  = targetKind(t)
+            act.lead = dist and math.floor(dist * 10) / 10 or nil
+            act.aimN = t and t.name or nil
+
+            --  ผูกกับบอสเฉพาะตอนที่เล็งใส่บอสจริงๆ เท่านั้น
+            if t and t.boss then act.boss = true end
+        end
+        --  Data ว่าง = สกิลบัฟ ไม่ผูกกับบอสเด็ดขาด ไม่ว่าตอนกดจะมีบอสอยู่หรือไม่
+
+        addAction(withAdopt(act, adopt))
     end
 end
 
@@ -2344,7 +3671,8 @@ local function tryOnce(a, before, attempt)
         --  เซิร์ฟเวอร์บอกลิมิตมา = คำสั่งนี้ไม่มีวันสำเร็จในมาโครนี้
         --  ทำเครื่องหมายไว้ให้ตัดออกตอนจบรอบ จะได้ไม่ต้องมาลองใหม่ทุกครั้งที่เล่น
         if type(result) == "string" and result:find("only place") then
-            a.impossible = true
+            a.impossible    = true
+            a.impossibleWhy = result
         end
 
         --  "You need $118 more to place!" คือเรื่องเงินไม่พอ ไม่ใช่การปฏิเสธถาวร
@@ -2376,10 +3704,50 @@ local function tryOnce(a, before, attempt)
         --  ดูทั้งยอดเงินที่จ่ายและระดับ — ทาวเวอร์บางตัวอัปฟรีจากบัฟส่วนลด
         --  ถ้าดูแค่ TotalSpent จะเข้าใจผิดว่าอัปไม่ขึ้นแล้ววนซ้ำจนหมดเวลา
         local spent0, lv0 = tSpent(m), tLevel(m)
-        pcall(cmdUpgrade, m)
-        local ok = waitUntil(function()
-            return tSpent(m) > spent0 or tLevel(m) > lv0
-        end, 2.5)
+
+        --  เก็บคำตอบของเซิร์ฟเวอร์ไว้ด้วย
+        --  เดิมเก็บเฉพาะตอนวาง ตอนอัปเกรดจึงไม่มีทางรู้ว่าพลาดเพราะอะไร
+        --  แล้วการพลาดเพราะเงินไม่พอก็ถูกนับรวมกับการพลาดถาวร จนหมดโควตาการลอง
+        --  ⚠ เซิร์ฟเวอร์ตอบกลับมาสองค่า ไม่ใช่ค่าเดียว
+        --      false, "You don't have enough money for this upgrade!"
+        --
+        --  บรรทัดเดิมเขียนว่า  local sent, reply = pcall(cmdUpgrade, m, a.path)
+        --  ซึ่งรับได้แค่ค่าแรกคือ false ส่วนข้อความจริงตกหล่นไปทั้งดุ้น
+        --  type(false) ไม่ใช่ string ดังนั้น lastReply จึงเป็นค่าว่างเสมอ
+        --  แล้วตัวคืนโควตา "เงินไม่พอไม่นับเป็นการลอง" ที่อยู่ใน runAction
+        --  ก็ไม่เคยทำงานสักครั้งเดียวตั้งแต่เขียนมา
+        --
+        --  หลักฐานจากบันทึกจริง Pursuit ขั้น 4 สาย 1 ราคา 42750
+        --  ถูกปฏิเสธเพราะเงินไม่พอแปดครั้งติดที่วินาที 480 ถึง 503
+        --  แปดครั้งคือโควตาพอดี มาโครเลยข้ามแล้วรายงานว่าเสร็จ
+        --  อีกยี่สิบวินาทีต่อมาผู้เล่นกดเองด้วยเงิน 60111 ขึ้นทันทีในครั้งเดียว
+        --  แปลว่ามันทำได้ตลอด แค่ยังไม่ถึงเวลา ไม่ใช่ทำไม่ได้
+        local res  = table.pack(pcall(cmdUpgrade, m, a.path))
+        local sent = res[1]
+
+        --  แยกสองเรื่องออกจากกัน เซิร์ฟเวอร์ตัดสินว่าอะไร กับ เหตุผลที่อธิบายมา
+        --  ค่าแรกคือคำตัดสิน ข้อความอาจอยู่ตำแหน่งไหนก็ได้ จึงไล่หาทั้งชุด
+        local srvOK, msg = nil, ""
+        if sent then
+            if res[2] == true then srvOK = true
+            elseif res[2] == false then srvOK = false end
+            for i = 2, res.n do
+                if type(res[i]) == "string" and res[i] ~= "" then msg = res[i] break end
+            end
+        end
+        lastReply = msg
+
+        --  ปฏิเสธมาตรงๆ แล้วก็ไม่ต้องนั่งรอดูผลอีก 2.5 วินาที
+        --  รอไปก็ไม่มีอะไรเปลี่ยน ได้แต่ถ่วงให้ครั้งต่อไปช้าลง
+        --  จากบันทึก แต่ละครั้งห่างกัน 3.1 วินาที ทั้งที่รู้ผลตั้งแต่เสี้ยววินาทีแรก
+        local ok
+        if srvOK == false then
+            ok = false
+        else
+            ok = waitUntil(function()
+                return tSpent(m) > spent0 or tLevel(m) > lv0
+            end, 2.5)
+        end
 
         --  วัดราคาจริงจาก @TotalSpent ของทาวเวอร์ตัวนั้นเอง
         --
@@ -2446,6 +3814,36 @@ local function tryOnce(a, before, attempt)
         --  สกิลไม่มีสัญญาณยืนยันที่อ่านได้ชัด ส่งครั้งเดียวแล้วผ่านไป
         --  ส่งซ้ำเสี่ยงเปลืองคูลดาวน์มากกว่าได้ประโยชน์
         return true
+
+    elseif a.type == "item" then
+        --  ของใช้ในสนาม เล็งใหม่ตามสถานการณ์จริง ไม่ยิงพิกัดเดิม
+        --
+        --  เหตุผลเดียวกับสกิลของ Pursuit  ศัตรูรอบใหม่เดินคนละจังหวะ
+        --  ยิงพิกัดที่อัดไว้คือยิงไปที่ที่ศัตรูเคยอยู่เมื่อรอบก่อน
+        --
+        --  ของบัฟทาวเวอร์ไปกลางกลุ่มทาวเวอร์ ของทำดาเมจไปกลางฝูงศัตรู
+        --  ตัดสินจากตอนอัดว่าส่งข้อมูลเส้นทางไปด้วยไหม ซึ่งบอกได้ว่ามันวางบนทางหรือบนพื้น
+        local old = a.pos and Vector3.new(a.pos[1], a.pos[2], a.pos[3]) or nil
+        local target, withPath = nil, a.onPath == true
+
+        if withPath then
+            local t = a.aimN and nearestEnemy(old or Vector3.new(), a.aimN) or nil
+            if not t and a.aim then t = nearestEnemy(old or Vector3.new(), a.aim) end
+            if not t then
+                local spot = densestSpot(tonumber(OPT.itemPackRadius) or 12)
+                if spot then target = spot end
+            else
+                target = t.pos
+            end
+        else
+            target = towerCluster() or old
+        end
+
+        --  หาเป้าใหม่ไม่ได้เลยก็ใช้พิกัดเดิม ดีกว่าไม่ใช้
+        target = target or old
+        if not target then return false end
+
+        return fireItem(a.kind, target, withPath) and true or false
 
     elseif a.type == "skip" then
         --  ส่งซ้ำได้หลายครั้ง
@@ -2584,7 +3982,14 @@ local function holdReason(a, idx, total, tries)
         --  ราคาสดอ่านจากช่องในเกมตอนนั้นจริงๆ สะท้อนทั้งสกินและบัฟส่วนลด
         --  ไม่มีทางเพี้ยนแบบราคาที่อัดไว้ ซึ่งมาจากการคำนวณย้อนหลังของสคริปต์เอง
         local live = (info and info.cost and info.cost > 0) and info.cost or nil
-        local need = live or a.cost or 0
+
+        --  ช่องบนจออ่านไม่ได้ ค่อยถอยมาคำนวณจากโมดูลเกม
+        --
+        --  เกิดขึ้นจริงตอนเกมเพิ่งโหลด ตอนสลับช่อง หรือตอนเปิดโหมดประหยัดเครื่อง
+        --  ที่ UI บางส่วนถูกซ่อน  ก่อนหน้านี้พอช่องอ่านไม่ได้ก็ตกไปใช้ราคาที่อัดไว้
+        --  ซึ่งเป็นราคาของรอบก่อน อาจคนละโหมดคนละส่วนลด
+        --  ราคาจากโมดูลเป็นของด่านนี้จริงๆ จึงน่าเชื่อกว่าหนึ่งขั้น
+        local need = live or placePriceOf(a.tower) or a.cost or 0
         local c = getCash()
         if c and need > 0 and c < need then
             return T("WAIT_CASH", idx, total, need, c)
@@ -2600,7 +4005,19 @@ local function holdReason(a, idx, total, tries)
     local need = a.cost or 0
     if a.type == "upgrade" then
         local m = refModel[a.ref]
-        local live = (m and m.Parent) and upgradeCost(m) or nil
+
+        --  ⚠ ต้องบอกสายไปด้วย ไม่งั้นราคาผิดจนรอเงินผิดยอด
+        --
+        --  เดิมเรียก upgradeCost(m) เฉยๆ ไม่ส่ง a.path
+        --  พอถึงขั้นที่แยกสาย ฟังก์ชันไม่รู้ว่าจะไปสายไหนก็เลือกสายที่ถูกที่สุดให้
+        --  Pursuit ขั้น 4 มีสองสาย 47500 กับ 13500 มันเลยตอบ 13500
+        --  มาโครจึงคิดว่าเงิน 13500 พอแล้วและยิงทันที ทั้งที่สายที่อัดไว้คือสาย 1
+        --  ซึ่งราคาจริง 42750 ผลคือถูกปฏิเสธรัวๆ ตั้งแต่เงิน 29887 ถึง 42261
+        --  ทุกครั้งกินโควตาการลองไปฟรีๆ จนหมดแล้วยอมแพ้
+        --
+        --  ส่ง a.path ไปด้วยแล้วมันจะรอจนเงินถึงยอดของสายนั้นจริงๆ
+        --  ยิงครั้งเดียวผ่าน ไม่ต้องรบกวนเซิร์ฟเวอร์แปดครั้ง
+        local live = (m and m.Parent) and upgradeCost(m, a.path) or nil
         if live then
             --  ราคาในโมดูลเป็น "ราคาป้าย" ยังไม่หักส่วนลด
             --  ส่วน a.cost มาจาก @TotalSpent = เงินที่จ่ายจริงรอบก่อน ซึ่งหักแล้ว
@@ -2634,12 +4051,34 @@ local function runAction(a, idx, total)
         end
     end
 
+    --  ⚠ ลิมิตรวมทั้งสนาม คนละตัวกับลิมิตต่อชนิด
+    --
+    --  towerLimit[ชนิด] คือ "วาง Farm ได้กี่ตัว" ซึ่งเรียนจากข้อความที่โดนปฏิเสธ
+    --  ส่วน GameState.TowerLimit คือ "วางได้ทั้งหมดกี่ตัว" ซึ่งเกมบอกมาตั้งแต่แรก
+    --  ที่ผ่านมาสคริปต์ไม่รู้จักตัวหลังเลย
+    --
+    --  พอเต็มเพดาน คำสั่งวางที่เหลือจะโดนปฏิเสธทีละคำสั่ง
+    --  แต่ละคำสั่งลองสี่ครั้งแล้วรอจนหมดเวลา มาโครยาวๆ จึงเสียเวลาไปเป็นนาที
+    --  ทั้งที่รู้ได้ตั้งแต่วินาทีแรกว่าไม่มีทางสำเร็จ
+    --
+    --  ไม่ตีตรา impossible เพราะเพดานเป็นสภาพชั่วคราว ขายทาวเวอร์ทิ้งก็วางต่อได้
+    --  แค่ข้ามรอบนี้ไป ไม่ใช่ตัดคำสั่งทิ้งถาวร
+    if a.type == "place" then
+        local gs = gameStateTable()
+        local cap = gs and tonumber(gs.TowerLimit)
+        if cap and cap > 0 and myTowerCount() >= cap then
+            lastReply = ("field is full (%d/%d towers)"):format(myTowerCount(), cap)
+            return false
+        end
+    end
+
     if a.type == "place" and a.tower and towerLimit[a.tower] then
         local have = countOfType(a.tower)
         if have >= towerLimit[a.tower] then
             lastReply = ("hit the %s limit of %d")
                 :format(a.tower, towerLimit[a.tower])
-            a.impossible = true
+            a.impossible    = true
+            a.impossibleWhy = lastReply
             return false
         end
     end
@@ -2701,7 +4140,12 @@ local function runAction(a, idx, total)
     --  เช่นจุดนั้นมีของวางอยู่แล้ว หรือชนลิมิตจำนวนทาวเวอร์ชนิดนั้น
     --  ลองต่อไปจนครบ 45 วินาทีก็ไม่มีทางสำเร็จ มีแต่ทำให้คำสั่งข้างหลังพลาดจังหวะ
     --  โดยเฉพาะโหวตข้ามเวฟที่มีหน้าต่างเวลาจำกัด
-    local MAX_TRIES = 4
+    --  อัปเกรดต้องใจเย็นกว่าคำสั่งอื่น
+    --
+    --  การวางล้มเหลวมักเป็นเหตุผลถาวร (จุดมีของ ชนลิมิต) ลองมากก็เสียเวลาเปล่า
+    --  แต่อัปเกรดล้มเหลวเกือบทั้งหมดคือ "เงินยังไม่พอ" ซึ่งเดี๋ยวก็พอ
+    --  ให้โควตาเท่ากันจึงไม่ยุติธรรมกับอัปเกรด และเป็นเหตุที่มันหลุดบ่อย
+    local MAX_TRIES = (a.type == "upgrade") and 8 or 4
 
     --  ราคาที่อัดไว้เชื่อไม่ได้ 100%
     --
@@ -2713,7 +4157,9 @@ local function runAction(a, idx, total)
     --  ทางแก้: รอเงินได้ แต่รอนานเกินนี้แล้วให้ลองยิงดูสักครั้ง
     --  ถ้าราคาที่จดไว้ผิดจริง คำสั่งจะผ่าน แล้วเราจะแก้ตัวเลขให้เองด้านล่าง
     --  ถ้าเงินไม่พอจริง เซิร์ฟเวอร์ก็แค่ปฏิเสธ ไม่มีอะไรเสียหาย
-    local CASH_PATIENCE = 12
+    --  อัปเกรดขั้นท้ายๆ ราคาหลักพัน กว่าฟาร์มจะปั๊มถึงใช้เวลานาน
+    --  รอ 12 วินาทีแล้วยิงทิ้งคือการรบกวนเปล่าๆ ในกรณีที่ราคาที่จดไว้ถูกอยู่แล้ว
+    local CASH_PATIENCE = (a.type == "upgrade") and 20 or 12
 
     local tries    = 0
     local tried    = 0                              -- เวลาที่ใช้ลองจริงเท่านั้น
@@ -2747,8 +4193,31 @@ local function runAction(a, idx, total)
                 tries > 1 and T("ATTEMPT", tries) or "")
 
             local t0 = os.clock()
+            lastReply = ""
             local ok, refused = tryOnce(a, before, tries)
-            tried = tried + (os.clock() - t0)
+            local spent = os.clock() - t0
+            tried = tried + spent
+
+            --  ⚠ พลาดเพราะเงินไม่พอ ห้ามกินโควตาการลอง
+            --
+            --  นี่คือสาเหตุที่อัปเกรดหลุดบ่อย
+            --  รอเงินครบ 12 วินาทีทีไร ระบบจะบังคับยิงหนึ่งครั้งเพื่อพิสูจน์ราคา
+            --  ถ้าเงินไม่พอจริง มันก็แค่พลาด แต่โควตาถูกหักไปหนึ่ง
+            --  ครบสี่ครั้ง (ราวหนึ่งนาที) ก็ยอมแพ้ ทั้งที่แค่ยังเก็บเงินไม่พอ
+            --  ทาวเวอร์ตัวนั้นเลยค้างอยู่ระดับเดิมไปตลอดทั้งเกม
+            --
+            --  เงินไม่พอคือ "ยังไม่ถึงเวลา" ไม่ใช่ "ทำไม่ได้" คืนโควตาให้
+            if not ok and type(lastReply) == "string" and lastReply ~= "" then
+                local low = lastReply:lower()
+                if low:find("need", 1, true) or low:find("more", 1, true)
+                    or low:find("afford", 1, true) or low:find("cash", 1, true)
+                    or low:find("money", 1, true) then
+                    tries    = tries - 1
+                    tried    = math.max(tried - spent, 0)
+                    refusals = 0
+                    waited   = 0        -- กลับไปรอเงินต่อ อย่าเพิ่งยิงซ้ำทันที
+                end
+            end
 
             --  ได้ราคาจริงจากเซิร์ฟเวอร์มาแล้ว ใช้ตัวนี้ก่อนเสมอ
             --
@@ -2807,16 +4276,47 @@ end
 --  เพราะตอนเล่นซ้ำเวลารวมเลื่อนเสมอจากการรอเงินและรอโหวต
 local waveStart = {}       -- เวฟ → os.clock ตอนที่เวฟนั้นเริ่ม (ระหว่างเล่น)
 
+--  คำสั่งที่สายสกิลกับสายโหวตทำไปแล้ว
+--
+--  สองสายนี้วิ่งขนานกับสายหลัก ตัวนับจึงต้องอยู่นอกฟังก์ชันทั้งสาม
+--  ไม่งั้นเลขบนจอจะนับแค่สายหลัก แล้วดูเหมือนคำสั่งหายไปเฉยๆ
+--  (จากภาพจริง ขึ้น [9/91] ทั้งที่ไฟล์มี 100 คำสั่ง ส่วนต่างคือสองสายนี้)
+local trackDone = 0
+
+--  จับเวลาเริ่มเวฟให้แม่นขึ้นสองชั้น
+--
+--  ชั้นที่หนึ่ง เปลี่ยนนาฬิกาจาก os.clock เป็นนาฬิกาของเซิร์ฟเวอร์
+--    เพราะจังหวะที่อัดไว้ต้องเทียบกับเวลาเดียวกับที่เกมใช้ ไม่ใช่เวลาของเครื่องเรา
+--
+--  ชั้นที่สอง ใช้ตัวนับถอยหลังทำนายจุดเริ่มแทนการรอสังเกตทีหลัง
+--    ของเดิมรู้ว่าเวฟเปลี่ยนก็ต่อเมื่อเห็นเลขเปลี่ยนแล้ว ซึ่งช้ากว่าจริงเสมอ
+--    อย่างน้อยเท่ากับรอบการตรวจ และมากกว่านั้นถ้าเครื่องแล็ก
+--    ตอนนี้พอเห็นตัวนับเดินถึงศูนย์ เรารู้ล่วงหน้าว่าเวฟจะเริ่มเมื่อไหร่
+--    จึงจดจุดเริ่มได้ตรงกว่า ไม่ใช่จดตอนที่เพิ่งมาเห็น
 local function watchWavesWhilePlaying()
     task.spawn(function()
         local last = getWave()
-        waveStart[last] = os.clock()
+        waveStart[last] = serverNow()
+
+        local lastLeft = waveTimeLeft()
+
         while playing do
-            local w = getWave()
+            local w    = getWave()
+            local left = waveTimeLeft()
+
             if w ~= last then
                 last = w
-                waveStart[w] = os.clock()
+
+                --  ตัวนับเพิ่งหมดพอดี จุดเริ่มจริงคือตอนที่มันถึงศูนย์
+                --  ถ้าเรามาเห็นช้าไปหน่อย ก็ถอยเวลากลับไปให้ตรง
+                local at = serverNow()
+                if lastLeft and lastLeft <= 2 then
+                    at = at - lastLeft
+                end
+                waveStart[w] = at
             end
+
+            lastLeft = left
             task.wait(0.2)
         end
     end)
@@ -2880,32 +4380,49 @@ local function runAbilityTrack(list)
         --
         --  ถ้าอ่านระยะไม่ได้ (เกมเปลี่ยนโครงสร้าง) ถอยไปใช้เกณฑ์เดิมคือ "บอสโผล่"
         --  ดีกว่าไม่ยิงเลยเพราะรอเงื่อนไขที่ไม่มีวันอ่านได้
+        --  ⚠ เลิกใช้ "บอสเข้าระยะทาวเวอร์" เป็นเงื่อนไข มันวัดผิดของ
+        --
+        --  ค่า @Range ของทาวเวอร์ไม่ใช่ระยะยิงเสมอไป
+        --  จากบันทึกจริง Pursuit อ่านได้ 8 ทั้งที่มันบินไปทั่วแผนที่
+        --  เลข 8 นั้นคือรัศมีลาดตระเวน ไม่ใช่ระยะที่มันทำดาเมจถึง
+        --  ส่วน Commander ระยะ 13 ก็ขึ้นว่า "นอกระยะ" ทั้งที่ Brute ยืนห่างแค่ 15
+        --  เกณฑ์นี้จึงไม่เคยเป็นจริงกับสกิลที่เจอจริงสักตัวเดียว
+        --
+        --  ของใหม่ยึดจากสิ่งที่ผู้เล่นทำจริงตอนอัด คือ "เล็งใส่อะไร"
+        --  a.aim จดไว้แล้วว่า mainboss / boss / mob
+        --  มาโครเก่าที่อัดไว้ก่อนมีระบบนี้จะมีแค่ a.boss ไม่มี a.aim
+        --  ให้ถือว่ารอบอสตัวไหนก็ได้ เหมือนพฤติกรรมเดิมที่ผู้ใช้คุ้นอยู่แล้ว
         if abilityTiming and a.boss and getWave() == a.wave then
-            --  "อ่านระยะได้ไหม" ต้องดูที่ @Range ของทาวเวอร์อย่างเดียว
+            --  รอ "ตัวที่ชื่อเดียวกับตอนอัด" เป็นหลัก
             --
-            --  รอบที่แล้วผมเช็คด้วย bossInRange(m) ~= nil ซึ่งผิด
-            --  ฟังก์ชันนั้นคืน nil ทั้งตอน "อ่านระยะไม่ได้" และตอน "ยังไม่มีบอสในสนาม"
-            --  พอเช็คตอนเวฟเพิ่งเริ่มซึ่งบอสยังไม่เกิด มันเลยสรุปว่าอ่านระยะไม่ได้ทุกครั้ง
-            --  แล้วถอยไปใช้เกณฑ์เดิมตลอด — ฟีเจอร์ระยะจึงไม่เคยได้ทำงานเลยสักครั้ง
-            local canRange = (m and m.Parent) and tRange(m) ~= nil
+            --  ⚠ ไม่ใช้การจัดหมวดบอสหลัก/มินิบอสเป็นเกณฑ์หลักแล้ว
+            --  Moveset แยกไม่ได้จริง มินิบอสหลายตัวก็มีสกิลของตัวเอง
+            --  Void Swordmaster ของ Hardcore มีสามสกิล แต่ไม่ใช่บอสปิดโหมด
+            --  ถ้าเชื่อ Moveset มันจะไปหยุดรอผิดตัวแล้วยิงผิดจังหวะ
+            --
+            --  ชื่อไม่กำกวม อัดตอนเล็ง Brute ก็รอ Brute ใช้ได้ทุกโหมดทันที
+            --  ไม่ต้องรู้ล่วงหน้าว่าโหมดนั้นบอสปิดชื่ออะไร
+            local wantName = a.aimN
+            local wantMain = (a.aim == "mainboss")
 
-            if canRange then
-                local inR, d, rng = bossInRange(m)
-                if not inR then
+            local function ready()
+                if wantName then return enemyNamed(wantName) end
+                if wantMain then return mainBossOnField() end
+                return bossOnField()
+            end
 
-                    local until_ = os.clock() + 150
-                    while playing and getWave() == a.wave and os.clock() < until_ do
-                        if bossInRange(m) then break end
-                        task.wait(0.15)
-                    end
-
+            if not ready() then
+                --  ตัวที่รอเป็นบอสมักออกท้ายเวฟ ให้เวลาเผื่อไว้มากหน่อย
+                local until_ = os.clock() + 180
+                while playing and getWave() == a.wave and os.clock() < until_ do
+                    if ready() then break end
+                    task.wait(0.2)
                 end
 
-            elseif not bossOnField() then
-                local until_ = os.clock() + 120
-                while playing and not bossOnField() and getWave() == a.wave
-                    and os.clock() < until_ do
-                    task.wait(0.2)
+                --  รอตัวที่ต้องการไม่ทันในเวฟนี้ ยอมใช้บอสตัวไหนก็ได้ที่มีอยู่
+                --  ดีกว่าทิ้งสกิลไปเฉยๆ ทั้งที่ยังมีเป้าให้ยิง
+                if not ready() and bossOnField() then
+                    wantName, wantMain = nil, false
                 end
             end
         end
@@ -2916,7 +4433,10 @@ local function runAbilityTrack(list)
             local st = waveStart[a.wave]
             if st then
                 while playing do
-                    local into = os.clock() - st
+                    --  ⚠ ต้องใช้นาฬิกาเดียวกับที่จด waveStart ไว้
+                    --  ตอนนี้ waveStart เก็บเวลาของเซิร์ฟเวอร์แล้ว จะเอา os.clock มาลบไม่ได้
+                    --  สองนาฬิกานี้เริ่มนับคนละจุด ลบข้ามกันได้ตัวเลขมั่วทันที
+                    local into = serverNow() - st
                     if into >= a.tw or getWave() > a.wave then break end
                     task.wait(0.15)
                 end
@@ -2987,8 +4507,77 @@ local function runAbilityTrack(list)
                 task.wait(0.3)
             end
 
-            pcall(cmdAbility, m, a.name, unpackValue(a.data))
+            local payload = unpackValue(a.data)
+
+            --  เล็งใหม่ตามตำแหน่งจริงตอนนี้ ไม่ใช้พิกัดที่อัดไว้
+            --
+            --  ⚠ นี่คือจุดที่เล่นซ้ำแล้วยิงลมมาตลอด
+            --  Patrol ของ Pursuit เก็บพิกัดปลายทางไว้ใน Data.position
+            --  ยิงพิกัดเดิมซ้ำ = เครื่องบินบินไปที่ที่ศัตรูเคยอยู่เมื่อรอบก่อน
+            --  รอบใหม่ศัตรูเดินคนละจังหวะ ตรงนั้นอาจว่างเปล่าไปแล้ว
+            --  และตัวสกิลเองก็ไม่ตามเป้า หลุดระยะเมื่อไหร่ก็เลิกยิง
+            --  ผู้เล่นจริงถึงต้องกดใหม่แล้วชี้จุดใหม่ทุกครั้งที่บอสเลยไป
+            --
+            --  ของใหม่ หาเป้าชนิดเดียวกับที่อัดไว้ แล้วเล็งไปที่ตัวมันตอนนี้
+            --  เล็งนำหน้าเท่ากับที่ผู้เล่นเคยนำไว้ (a.lead) ไปตามทิศที่มันเดิน
+            --  หาเป้าชนิดนั้นไม่เจอก็ใช้พิกัดเดิม ดีกว่าไม่ยิงเลย
+            if a.aim and type(payload) == "table" and typeof(payload.position) == "Vector3" then
+                local old = payload.position
+
+                --  ไล่จากแม่นที่สุดไปหยาบที่สุด
+                --    ชื่อเดียวกับตอนอัด → หมวดเดียวกับตอนอัด → ตัวไหนก็ได้ที่ใกล้จุดเดิม
+                local t = a.aimN and nearestEnemy(old, a.aimN) or nil
+                if not t then t = nearestEnemy(old, a.aim) end
+                if not t and a.aim ~= "mob" then t = nearestEnemy(old) end
+
+                if t then
+                    local aimAt = t.pos
+
+                    --  เล็งนำ ใช้ทิศที่ศัตรูกำลังเดินจากพิกัดเก่าไปหาพิกัดใหม่
+                    --  วัดสองครั้งห่างกันนิดเดียวเพื่อรู้ทิศ ไม่ต้องพึ่งข้อมูลเส้นทาง
+                    local lead = tonumber(a.lead) or 0
+                    if lead > 0.5 then
+                        local p1 = t.pos
+                        task.wait(0.12)
+                        local t2 = nearestEnemy(p1)
+                        if t2 and t2.name == t.name then
+                            local move = t2.pos - p1
+                            if move.Magnitude > 0.01 then
+                                aimAt = t2.pos + move.Unit * lead
+                            else
+                                aimAt = t2.pos
+                            end
+                        end
+                    end
+
+                    payload.position = aimAt
+                end
+            end
+
+            --  รอให้พ้นคูลดาวน์ก่อนค่อยยิง
+            --
+            --  เดิมยิงเลยแล้วผ่านไป ถ้าตอนนั้นติดคูลดาวน์ คำสั่งนั้นหายไปเงียบๆ
+            --  เกมบล็อกให้ตั้งแต่ฝั่งไคลเอนต์ตอนคนกด แต่มาโครยิงตรงเข้าเซิร์ฟเวอร์
+            --  จึงไม่มีอะไรกันไว้เลย นี่คือรูที่ทำให้สกิลหายไปโดยไม่มีร่องรอย
+            --
+            --  รอไม่เกินความยาวคูลดาวน์บวกเผื่อนิดหน่อย ไม่รอจนโลกแตก
+            --  อ่านค่าไม่ได้ก็ยิงไปตามเดิม ไม่ใช่เหตุให้ทิ้งคำสั่ง
+            local left = abilityCooldown(m, a.name)
+            if left > 0 then
+                local until_ = os.clock() + math.min(left + 2, 60)
+                while playing and os.clock() < until_ do
+                    if abilityCooldown(m, a.name) <= 0 then break end
+                    task.wait(0.2)
+                end
+            end
+
+            if playing then pcall(cmdAbility, m, a.name, payload) end
         end
+
+        --  จบคำสั่งนี้แล้ว นับรวมเข้าความคืบหน้าโดยรวม
+        --  นับตรงนี้ ไม่ใช่ตอนเริ่มรอบ เพราะสกิลรอจังหวะบอสได้เป็นนาที
+        --  ถ้านับตอนเริ่มจะขึ้นเต็มร้อยตั้งแต่ยังไม่ได้กดอะไรเลย
+        trackDone = trackDone + 1
     end
 end
 
@@ -3021,6 +4610,7 @@ local function runSkipTrack(list)
         --  งบเวลา/การรอเงิน/การลองซ้ำของ "คิวหลัก" ซึ่งการโหวตไม่ต้องใช้เลย
         --  ตัวการส่งซ้ำอยู่ในบล็อก skip ของ tryOnce อยู่แล้ว
         pcall(tryOnce, a, nil, 1)
+        trackDone = trackDone + 1
     end
 end
 
@@ -3263,6 +4853,22 @@ local function autoBuffLoop()
                         --  และถ้ายิงไป ผลที่ไม่ขึ้นจะถูกนับเป็นหลักฐานว่า "ไม่ใช่บัฟ" ทั้งที่ไม่ใช่
                         local blocked = anyBuffRunning(kind)
 
+                        --  ติดคูลดาวน์อยู่ก็อย่าเพิ่งยิง รอให้พ้นก่อน
+                        --
+                        --  ตรงนี้ยิงถี่กว่าที่ไหนในสคริปต์ เพราะหมุนวนไม่รู้จบ
+                        --  ยิงตอนติดคูลดาวน์นอกจากไม่ได้อะไร ยังไปเพิ่มตัวนับพลาด
+                        --  จนระบบตัดสินผิดว่าสกิลนี้ไม่ใช่บัฟแล้วเลิกใช้มันไปเลย
+                        --  ซึ่งเป็นความเสียหายถาวรของรอบนั้น
+                        local cd = abilityCooldown(m, ability)
+                        if cd > 0 then
+                            blocked = true
+                            local until_ = os.clock() + math.min(cd + 2, 60)
+                            while autoBuff and buffGen == myGen and os.clock() < until_ do
+                                if abilityCooldown(m, ability) <= 0 then break end
+                                task.wait(0.2)
+                            end
+                        end
+
                         pcall(cmdAbility, m, ability, {})
 
                         --  2. รอให้บัฟ "ขึ้นจริง" ก่อนไปตัวถัดไป
@@ -3320,6 +4926,55 @@ local function playOnce()
                 pos  = Vector3.new(act.pos[1], act.pos[2], act.pos[3]),
                 name = act.tower,
             }
+
+        --  ref ที่รับเข้าระบบกลางคันไม่มีคำสั่งวางคู่กัน
+        --  แต่มันพกตำแหน่งมาเอง ใช้ตัวนั้นแทน
+        --  ไม่ทำตรงนี้ คำสั่งพวกนั้นจะหาทาวเวอร์ไม่เจอแล้วไปลงผิดตัว
+        elseif act.ref and act.at and not refPos[act.ref] then
+            refPos[act.ref] = {
+                pos  = Vector3.new(act.at[1], act.at[2], act.at[3]),
+                name = act.atName,
+            }
+        end
+    end
+
+    --  ⚠ รวมเลขที่ชี้ไปทาวเวอร์ตัวเดียวกัน
+    --
+    --  ตอนอัด ถ้าการจับคู่ยังไม่เสร็จ ตัวรับเข้าระบบจะให้เลขใหม่ซ้อนไปอีกใบ
+    --  ทาวเวอร์ตัวเดียวจึงมีสองเลข เช่น ref 2 (จากคำสั่งวาง) กับ ref 4 (จากคำสั่งอัป)
+    --
+    --  ตอนเล่น ทาวเวอร์ตรงนั้นถูกเลขแรกจองไปแล้ว เลขที่สองจึงหาไม่เจอ
+    --  แล้วคำสั่งของมันก็ถูกข้ามทั้งที่ทาวเวอร์อยู่ตรงนั้นจริง
+    --  (เจอในไฟล์จริง: upgrade ref=4 at=(-0.3,1,-15.9) ตรงกับ place ref=2 เป๊ะ)
+    --
+    --  เลขที่พกตำแหน่งมาเอง ถ้าตรงกับคำสั่งวางไหน ก็คือทาวเวอร์ตัวนั้น รวมเข้าด้วยกัน
+    do
+        local merged = {}
+        for _, act in ipairs(macro.actions) do
+            if act.ref and act.at and not merged[act.ref] then
+                local p = Vector3.new(act.at[1], act.at[2], act.at[3])
+
+                for _, other in ipairs(macro.actions) do
+                    if other.type == "place" and other.pos and other.ref ~= act.ref then
+                        local q = Vector3.new(other.pos[1], other.pos[2], other.pos[3])
+                        --  ชื่อต้องตรงด้วย กันกรณีขายแล้ววางตัวอื่นทับที่เดิม
+                        if (p - q).Magnitude <= 3
+                            and ((not act.atName) or act.atName == other.tower) then
+                            merged[act.ref] = other.ref
+                            break
+                        end
+                    end
+                end
+            end
+        end
+
+        if next(merged) then
+            for _, act in ipairs(macro.actions) do
+                if act.ref and merged[act.ref] then
+                    act.ref = merged[act.ref]
+                    act.at, act.atName = nil, nil
+                end
+            end
         end
     end
 
@@ -3344,7 +4999,17 @@ local function playOnce()
         end
     end
 
+    --  ⚠ คำสั่งถูกแยกเป็นสามสายที่วิ่งขนานกัน ไม่ได้หายไปไหน
+    --
+    --  เลข [5/91] ที่ขึ้นระหว่างเล่นคือความคืบหน้าของ "สายหลัก" เท่านั้น
+    --  สกิลกับการโหวตข้ามเวฟถูกยกไปวิ่งสายของตัวเอง เพราะสองอย่างนั้น
+    --  ต้องรอจังหวะ ไม่ใช่รอคิว ถ้าปล่อยไว้ในสายเดียวมันจะไปหน่วงการวางและอัปเกรด
+    --
+    --  ผลข้างเคียงคือเลขที่เห็นน้อยกว่าจำนวนที่อัดไว้ ดูเหมือนคำสั่งโดนลบ
+    --  ทั้งที่ยังอยู่ครบทุกคำสั่ง แค่ไปนับอยู่คนละสาย
+    --  จึงต้องสรุปให้ครบทั้งสามสายตอนจบ ไม่งั้นเข้าใจผิดได้ง่ายมาก
     local mainList, abilityList, skipList = {}, {}, {}
+    local autoHandled = 0    -- สกิลที่ยกให้ระบบหมุนบัฟดูแลแทน
 
     --  ชนิดที่ระบบหมุนบัฟดูแลอยู่ มาโครต้องไม่ไปกดซ้ำ ไม่งั้นจะแย่งกันเอง
     --  แล้วบัฟจะชนกันจนได้ผลแค่ตัวที่กดก่อน ซึ่งแย่กว่าไม่กดเลย
@@ -3358,7 +5023,9 @@ local function playOnce()
             and placeName[act.ref] == buffKind
 
         if handledByAuto then
-            --  ปล่อยให้ระบบหมุนบัฟจัดการ
+            --  ปล่อยให้ระบบหมุนบัฟจัดการ ไม่ใส่ในสายไหนเลย
+            --  นับไว้ด้วย ไม่งั้นตอนสรุปจะดูเหมือนคำสั่งหายไปเฉยๆ
+            autoHandled = autoHandled + 1
         elseif act.type == "ability" and abilityTiming then
             table.insert(abilityList, act)
         elseif act.type == "skip" then
@@ -3398,7 +5065,19 @@ local function playOnce()
 
     end
 
+    --  ⚠ ล้างธงทุกครั้งที่เริ่มเล่น
+    --
+    --  "ทำไม่ได้" ขึ้นกับสภาพในสนามตอนนั้น ไม่ใช่คุณสมบัติถาวรของคำสั่ง
+    --  รอบนี้ชนลิมิตเพราะทาวเวอร์ตัวก่อนวางไปแล้ว รอบหน้าอาจไม่ชน
+    --  ถ้าไม่ล้าง ธงจะติดไปทั้งชีวิตของไฟล์ แล้วคำสั่งนั้นจะถูกข้ามตลอดกาล
+    --  ซึ่งให้ผลเหมือนการลบทิ้งที่เพิ่งเอาออกไปไม่มีผิด
+    for _, act in ipairs(macro.actions) do
+        act.impossible    = nil
+        act.impossibleWhy = nil
+    end
+
     local playStart = os.clock()
+    trackDone = 0            -- รอบใหม่ เริ่มนับสายสกิลกับสายโหวตใหม่
     waveStart = {}
     failLog = {}
     costFixed, paidOf = 0, {}
@@ -3430,8 +5109,33 @@ local function playOnce()
     local fails = 0
 
     watchWavesWhilePlaying()
+
+    --  ⚠ แยกสายสกิลตามทาวเวอร์ ไม่ใช่สายเดียวรวมทุกตัว
+    --
+    --  ของเดิมเดินทีละคำสั่งตามลำดับในสายเดียว
+    --  สกิลที่รอ "บอสเข้าระยะ" รอได้ถึง 150 วินาที และระหว่างนั้น
+    --  สกิลของทาวเวอร์ตัวอื่นทั้งหมดต้องต่อคิวรอตาม แม้จะคนละเวฟคนละเรื่องกัน
+    --  ผลคือสกิลที่อัดไว้ตอนทาวเวอร์ยังระดับต้นๆ ไปได้กดตอนใกล้ตันแล้ว
+    --
+    --  แยกตามทาวเวอร์แล้วแต่ละตัวเดินของตัวเอง ไม่มีใครขวางใคร
+    --  ลำดับภายในทาวเวอร์เดียวกันยังเรียงเหมือนเดิม ซึ่งเป็นลำดับที่มีความหมายจริง
+    --  (สกิลของทาวเวอร์ตัวเดียวกันมีคูลดาวน์ร่วมกัน ยิงสลับลำดับไม่ได้)
     if #abilityList > 0 then
-        task.spawn(function() pcall(runAbilityTrack, abilityList) end)
+        local byTower = {}
+        local order = {}
+        for _, a in ipairs(abilityList) do
+            local k = tostring(a.ref)
+            if not byTower[k] then
+                byTower[k] = {}
+                table.insert(order, k)
+            end
+            table.insert(byTower[k], a)
+        end
+
+        for _, k in ipairs(order) do
+            local list = byTower[k]
+            task.spawn(function() pcall(runAbilityTrack, list) end)
+        end
     end
     if #skipList > 0 then
         task.spawn(function() pcall(runSkipTrack, skipList) end)
@@ -3439,6 +5143,23 @@ local function playOnce()
 
     for i = startFrom, #mainList do
         local a = mainList[i]
+
+        --  ⚠ ข้ามคำสั่งที่พิสูจน์แล้วในรอบนี้ว่าทำไม่ได้
+        --
+        --  ธงนี้เคยมีไว้เพื่อ "ลบทิ้งถาวร" อย่างเดียว ไม่เคยถูกใช้ข้ามเลย
+        --  พอเลิกลบ ธงก็ไร้ประโยชน์ทันที ทั้งที่มันมีข้อมูลที่มีค่าอยู่
+        --
+        --  ใช้ข้ามแทน ได้ประโยชน์เท่าเดิมโดยไม่ต้องทำลายอะไร
+        --  เจอครั้งแรกก็รู้แล้วว่าไม่ได้ ครั้งต่อไปในรอบเดียวกันข้ามได้เลย
+        --  ไม่ต้องเสียเวลาลองซ้ำสี่ครั้งแล้วรอหมดเวลาทุกครั้ง
+        --  Luau มี continue ใช้ได้ ไม่ต้องห่อ else ทั้งก้อนซึ่งเสี่ยงพลาดวงเล็บ
+        if a.impossible then
+            fails = fails + 1
+            status = ("Skipped command %d (%s) - %s")
+                :format(i, actionLabel(a), tostring(a.impossibleWhy or "not possible"))
+            task.wait(0.05)
+            continue
+        end
 
         --  ถูกสั่งหยุดกลางคัน — จดไว้ว่าค้างที่ไหน แล้วค่อยเล่นต่อรอบหน้า
         if not playing then
@@ -3477,7 +5198,15 @@ local function playOnce()
         if not playing then break end
 
         local actionAt = os.clock()
-        local ok, wasDead = runAction(a, i, total)
+        --  เลขบนจอต้องเป็นความคืบหน้าของทั้งมาโคร ไม่ใช่แค่สายหลัก
+        --
+        --  เดิมส่ง i กับ total ของสายหลักตรงๆ จึงขึ้น [9/91] ทั้งที่ไฟล์มี 100 คำสั่ง
+        --  ส่วนต่างคือสกิลกับโหวตที่วิ่งอยู่คนละสาย ไม่ได้หายไปไหน
+        --  แต่คนอ่านย่อมเข้าใจว่าคำสั่งโดนลบ ซึ่งเป็นคนละเรื่องกันคนละโลก
+        --
+        --  ตัวหารเป็นยอดรวมจริงทุกสาย ตัวตั้งบวกสิ่งที่สายอื่นทำไปแล้วเข้าไปด้วย
+        local grand = total + #abilityList + #skipList + autoHandled
+        local ok, wasDead = runAction(a, i + trackDone + autoHandled, grand)
         local spent = os.clock() - actionAt
         if not ok then
             --  จดไว้สรุปท้ายไฟล์ จะได้ไม่ต้องไล่อ่านทั้ง 800 บรรทัด
@@ -3518,17 +5247,21 @@ local function playOnce()
         task.wait(cmdDelay)
     end
 
-    --  ตัดคำสั่งที่พิสูจน์แล้วว่าเป็นไปไม่ได้ออกจากมาโครถาวร
+    --  ⚠ เลิกตัดคำสั่งทิ้งถาวรหลังเล่นจบ
     --
-    --  มาโครที่อัดไว้ก่อนมีตัวตรวจตอนอัด ยังมีคำสั่งที่ผู้เล่นกดพลาดติดอยู่
-    --  ปล่อยไว้ก็เสียเวลาทุกรอบที่เล่น เก็บกวาดให้เองดีกว่าให้ไปอัดใหม่ทั้งชุด
+    --  โค้ดเดิมลบคำสั่งที่ทำเครื่องหมายว่า "เป็นไปไม่ได้" ออกจากไฟล์ทุกครั้งที่เล่นจบ
+    --  นี่คือคำตอบของ "อัดไว้ 109 แล้วกลายเป็น 102" — ไม่ได้หายตอนอัด แต่หายตอนเล่น
+    --  ไฟล์ถูกเขียนทับด้วยเวอร์ชันที่สั้นลงทุกรอบ และกู้กลับไม่ได้
+    --
+    --  ธง impossible ตั้งจากสองกรณีคือชนลิมิตทาวเวอร์ ซึ่งดูน่าเชื่อถือ
+    --  แต่ลิมิตขึ้นกับสภาพในสนามตอนนั้น ไม่ใช่คุณสมบัติถาวรของคำสั่ง
+    --  รอบนี้ชนลิมิตเพราะทาวเวอร์ตัวก่อนหน้าวางไปแล้ว รอบหน้าอาจไม่ชน
+    --  ยิ่งช่วงที่การผูกเลขยังพลาดอยู่ ยิ่งมีคำสั่งดีๆ โดนตีตราผิดไปเยอะ
+    --
+    --  ผลของการเลิกลบ: มาโครจะมีคำสั่งที่วางไม่ได้ติดอยู่บ้าง
+    --  ตอนเล่นมันลองแล้วข้ามภายในไม่กี่วินาที ซึ่งรับได้
+    --  แลกกับการไม่เสียคำสั่งที่ถูกต้องไปถาวร ซึ่งกู้ไม่ได้เลย
     local cleaned = 0
-    for i = #macro.actions, 1, -1 do
-        if macro.actions[i].impossible then
-            table.remove(macro.actions, i)
-            cleaned = cleaned + 1
-        end
-    end
 
     --  บันทึกราคาที่เรียนรู้ได้ลงไฟล์ ไม่งั้นความรู้นี้หายไปทุกรอบ
     --
@@ -3543,7 +5276,13 @@ local function playOnce()
     if playing then
         --  เล่นจนจบรายการแล้ว ไม่มีอะไรให้เล่นต่อ
         resume = nil
-        status = fails == 0 and T("DONE_ALL", total) or T("DONE_SKIP", fails)
+        status = fails == 0
+            and T("DONE_ALL",
+                    total + #abilityList + #skipList + autoHandled,
+                    total, #abilityList, #skipList,
+                    autoHandled > 0
+                        and (", %d handled by Auto Buff"):format(autoHandled) or "")
+            or T("DONE_SKIP", fails)
     end
 end
 
@@ -3567,6 +5306,39 @@ local function startPlaying()
             Notify("Loadout Mismatch", msg, "Warning", "solar/danger-triangle-bold", 8)
         end)
     end
+
+    --  บอกตั้งแต่ก่อนเริ่มถ้ามาโครต้องการทาวเวอร์เกินที่ด่านนี้ให้วางได้
+    --
+    --  ⚠ เตือนเฉยๆ ไม่มีอะไรมากกว่านั้น
+    --  ตอนแรกผมจะให้มันจดเพดานตอนอัดไว้แล้วเทียบให้ดูว่าหดมาจากเท่าไหร่
+    --  แต่ผู้ใช้บอกว่าไม่ต้อง เพดานหดเพราะเล่นเป็นทีมก็ควรอัดมาโครใหม่
+    --  ไม่ใช่ให้สคริปต์มาดัดแปลงมาโครเก่าให้พอดีกับสภาพใหม่
+    --  ซึ่งถูกแล้ว ยัดมาโครที่ไม่พอดีลงไปก็ได้ผลครึ่งๆ กลางๆ อยู่ดี
+    --
+    --  นับเฉพาะคำสั่งวางที่ไม่มีคำสั่งขายตามมา เพราะการขายคืนช่องให้
+    --  มาโครที่ขายฟาร์มทิ้งตอนท้ายจึงใช้ช่องน้อยกว่าจำนวนคำสั่งวางจริง
+    pcall(function()
+        local gs  = gameStateTable()
+        local cap = gs and tonumber(gs.TowerLimit)
+        if not (cap and cap > 0) then return end
+
+        local sold = {}
+        for _, act in ipairs(macro.actions) do
+            if act.type == "sell" and act.ref then sold[act.ref] = true end
+        end
+
+        local need = 0
+        for _, act in ipairs(macro.actions) do
+            if act.type == "place" and not sold[act.ref] then need = need + 1 end
+        end
+
+        if need > cap then
+            local warn = ("⚠ This macro places %d towers but the field allows %d")
+                :format(need, cap)
+            loadoutMsg = (loadoutMsg ~= "" and (loadoutMsg .. "\n") or "") .. warn
+            Notify("Tower limit", warn, "Warning", "solar/danger-triangle-bold", 8)
+        end
+    end)
 
     playing = true
     lastError = ""
@@ -4480,7 +6252,14 @@ local function blackApply(on)
             blackGui.Name           = "ShadowXBlack"   -- ต้องหาเจอ เวลารันทับจะได้เก็บกวาดได้
             blackGui.ResetOnSpawn   = false
             blackGui.IgnoreGuiInset = true          -- คลุมแถบบนด้วย
-            blackGui.DisplayOrder   = 2147483647
+
+            --  ⚠ ต่ำกว่าปุ่มเปิดปิดหนึ่งขั้น
+            --
+            --  เดิมตั้งไว้สูงสุด มันเลยคลุมปุ่มเปิดปิดของเราไปด้วย
+            --  พอเปิดจอดำแล้วกดปุ่มไม่ได้ ต้องปิดสคริปต์ทิ้งอย่างเดียว
+            --  ซึ่งขัดกับจุดประสงค์ของจอดำที่มีไว้เปิดค้างตอน AFK
+            --  ลดลงหนึ่งก็ยังคลุมทุกอย่างของเกมได้เหมือนเดิม
+            blackGui.DisplayOrder   = 2147483646
             blackGui.Parent         = pg
 
             local f = Instance.new("Frame")
@@ -4522,10 +6301,28 @@ end
 --  ปุ่มเดียวจบ: อยู่ที่ไหนก็ตามที่ไม่ใช่ล็อบบี้หลัก ถ้ามีคนอื่นให้กลับล็อบบี้หลักเลย
 --  ไม่ต้องหน่วงเวลา ไม่ต้องเลือกปลายทาง เพราะ Auto Join รับช่วงหาห้องใหม่ต่อเอง
 --  ครอบคลุมทั้งกรณีย้ายไปเซิร์ฟใหม่แล้วเจอคน และกรณีมีคนโผล่มากลางเกม
+--  ⚠ นับคนในแมตช์ ไม่ใช่คนในเซิร์ฟเวอร์
+--
+--  เดิมใช้ #Players:GetPlayers() ซึ่งนับทุกคนที่อยู่ในเซิร์ฟเวอร์เดียวกัน
+--  แต่เซิร์ฟเวอร์หนึ่งตัวมีหลายแมตช์วิ่งพร้อมกันได้ คนที่นับได้อาจอยู่คนละแมตช์
+--  แล้วเราก็เด้งออกทั้งที่แมตช์ของเรายังมีเราคนเดียว
+--
+--  GameState.PlayerCount นับเฉพาะในแมตช์ (ยืนยันจากการดัมป์ ได้ 1 ตอนเล่นเดี่ยว)
+--  และมี PlayerCountPerTeam แยกตามทีมด้วย เผื่อโหมดที่แบ่งทีม
+local function matchPlayerCount()
+    local gs = gameStateTable()
+    if gs then
+        local ok, n = pcall(function() return tonumber(gs.PlayerCount) end)
+        if ok and n and n > 0 then return n end
+    end
+    --  อ่านไม่ได้ค่อยถอยไปนับทั้งเซิร์ฟเวอร์แบบเดิม
+    return #Players:GetPlayers()
+end
+
 task.spawn(function()
     while ALIVE do
         task.wait(2)
-        if OPT.leavePlayers and not inMainLobby() and #Players:GetPlayers() > 1 then
+        if OPT.leavePlayers and not inMainLobby() and matchPlayerCount() > 1 then
             status = "Another player joined - returning to the main lobby"
             pcall(leaveToMainLobby)
             task.wait(12)      -- กันสั่งซ้ำระหว่างกำลังย้าย
@@ -4619,9 +6416,25 @@ local function macroLoadout()
 end
 
 --  ใส่อยู่ตรงกับที่มาโครต้องใช้แล้วหรือยัง
+--
+--  ⚠ liveEquip เชื่อไม่ได้ตัวเดียว
+--  มันสร้างจากการดักคำสั่งที่ "เราเห็นตอนรันอยู่" เท่านั้น
+--  ถ้าผู้ใช้ถอดทาวเวอร์ออกไปก่อนเปิดสคริปต์ เราจะไม่รู้เลย
+--  ของจริงคือ EquippedTowers ที่เกมบอกมาตรงๆ ใช้ตัวนั้นก่อนเสมอ
 local function loadoutMatches()
     local list = macroLoadout()
     if not (list and #list > 0) then return true end
+
+    local live = equippedTowers()
+    if live then
+        local have = {}
+        for _, name in pairs(live) do have[name] = true end
+        for _, t in ipairs(list) do
+            if not have[t.name] then return false end
+        end
+        return true
+    end
+
     for _, t in ipairs(list) do
         if not liveEquip[t.name] then return false end
     end
@@ -4637,47 +6450,425 @@ end
 --  ไม่ได้ทำให้อะไรพัง แต่รกและไม่จำเป็น เว้นจังหวะให้มันตามทันดีกว่า
 --
 --  ตัวที่ใส่อยู่แล้วก็ข้ามไปเลย ไม่ต้องยิงซ้ำให้เสียเที่ยว
+--  ⚠ SelectTower ไม่ได้ "ใส่" ทาวเวอร์ มันแค่เลือกดูกับตั้งสกิน
+--
+--  ที่ผ่านมาผมใช้คำสั่งเดียวคือ
+--      RE("Streaming", "SelectTower", ชื่อ, สกิน, true)
+--  ซึ่งใช้ได้ตอนทาวเวอร์อยู่ในช่องอยู่แล้ว แค่เปลี่ยนสกินให้ตรง
+--  แต่ถ้าถอดทาวเวอร์ตัวนั้นออกจากช่องไปเลย คำสั่งนี้ไม่พามันกลับมา
+--  ตรงกับอาการที่เจอ ถอดออกแล้วเปิดสวิตช์ก็ไม่มีอะไรเกิดขึ้น
+--
+--  คำสั่งจริงมาจาก InventoryView บรรทัด 1275 (ฟังก์ชัน toggleEquipTower)
+--      Inventory:FireServer("Equip", "Tower", ชื่อ)
+--      Inventory:FireServer("Unequip", "Tower", ชื่อ)
+--  โดย Inventory คือ Network.Channel("Inventory") ซึ่งกางออกมาเป็น
+--      RE:FireServer("Inventory", "Equip", "Tower", ชื่อ)
+--  ตรงกับที่ดักได้จาก rspy เป๊ะ
+--
+--  ส่วนสกินมีคำสั่งของตัวเองด้วย (บรรทัด 1248)
+--      RE:FireServer("Inventory", "Equip", "Skin", ชื่อทาวเวอร์, ชื่อสกิน)
+--  ใช้ตัวนี้แทนดีกว่า เพราะเป็นเส้นทางเดียวกับที่ปุ่มในเกมใช้จริง
 local function applyLoadout()
     local list = macroLoadout()
     if not (list and #list > 0 and RE) then return false end
 
+    --  ช่องมีจำกัด ต้องถอดตัวที่มาโครไม่ได้ใช้ออกก่อน ไม่งั้นใส่ไม่ลง
+    --  ถอดเฉพาะตัวที่เกินความจำเป็นจริงๆ ไม่ไปยุ่งกับของที่ตรงอยู่แล้ว
+    local want = {}
+    for _, t in ipairs(list) do want[t.name] = t.skin or "Default" end
+
     local sent = 0
+    local live = equippedTowers()
+
+    --  ต้องใส่เพิ่มกี่ตัว ถอดออกได้กี่ตัว
+    --
+    --  ⚠ รอบก่อนผมเขียนเงื่อนไขผิด ใช้ "จำนวนที่ใส่อยู่ ไม่เกินจำนวนที่ต้องการ"
+    --  ซึ่งเป็นจริงทันทีเมื่อช่องเต็มห้าและมาโครก็ต้องการห้า
+    --  มันเลยไม่ถอดอะไรเลยแล้วก็ใส่ไม่ลงสักตัว ทั้งที่มีของผิดอยู่สองช่อง
+    --
+    --  ตัวเลขที่ถูกคือ "ขาดอยู่กี่ตัว" เทียบกับ "ถอดได้กี่ตัว"
+    local missing, spare = {}, {}
+    local have = {}
+    if live then
+        for _, name in pairs(live) do have[name] = true end
+    end
     for _, t in ipairs(list) do
-        if liveEquip[t.name] ~= t.skin then
-            pcall(function()
-                RE:FireServer("Streaming", "SelectTower", t.name, t.skin, true)
-            end)
-            liveEquip[t.name] = t.skin
-            sent = sent + 1
-            task.wait(0.6)
+        if not have[t.name] then table.insert(missing, t.name) end
+    end
+    if live then
+        for _, name in pairs(live) do
+            if not want[name] then table.insert(spare, name) end
         end
     end
+
+    --  ถอดเท่าที่จำเป็นเท่านั้น ไม่ไปยุ่งกับตัวที่ตรงอยู่แล้ว
+    for i = 1, math.min(#missing, #spare) do
+        local name = spare[i]
+        pcall(function()
+            RE:FireServer("Inventory", "Unequip", "Tower", name)
+        end)
+        liveEquip[name] = nil
+        sent = sent + 1
+        task.wait(0.4)
+    end
+
+    --  ใส่ตัวที่ยังขาด
+    for _, name in ipairs(missing) do
+        pcall(function()
+            RE:FireServer("Inventory", "Equip", "Tower", name)
+        end)
+        sent = sent + 1
+        task.wait(0.4)
+    end
+
+    --  ⚠ ไม่ยุ่งกับสกินเด็ดขาด
+    --
+    --  เดิมตั้งสกินให้ตรงกับตอนอัดด้วย ซึ่งเป็นการตัดสินใจแทนผู้ใช้
+    --  ผู้ใช้เลือกสกินไว้เองอยู่แล้วและอยากเปลี่ยนเองตอนไหนก็ได้
+    --  สกินไม่มีผลต่อการเล่นมาโครเลย ราคากับตำแหน่งเหมือนกันหมด
+    --  หน้าที่ของสวิตช์นี้คือ "ทาวเวอร์ครบไหม" อย่างเดียว
+
     return true, sent
 end
 
 --  ใส่ทาวเวอร์ให้เองตอนอยู่ล็อบบี้
 --
 --  ต้องทำที่ล็อบบี้เท่านั้น เข้าด่านแล้วช่องทาวเวอร์ล็อกไปแล้ว แก้ไม่ได้อีก
---  ทำครั้งเดียวต่อการเข้าล็อบบี้หนึ่งครั้ง ไม่ใช่วนยิงรัวๆ
+--
+--  ⚠ เดิมจำไว้ว่า "มาโครตัวนี้จัดการไปแล้ว" แล้วไม่ยุ่งอีกเลยทั้งรอบ
+--  ผู้ใช้ถอดทาวเวอร์ออกใหม่ก็ไม่มีใครใส่กลับ ต้องปิดเปิดสวิตช์เอง
+--  ซึ่งขัดกับความหมายของคำว่าอัตโนมัติ
+--
+--  ตอนนี้ตรวจทุกสามวินาทีตลอดเวลาที่อยู่ล็อบบี้ ไม่จำว่าเคยทำแล้ว
+--  แต่กันการยิงรัวด้วยการเว้นระยะหลังลงมือแต่ละครั้ง
+--  ปกติ loadoutMatches จะตอบว่าตรงแล้วและไม่มีอะไรเกิดขึ้น ราคาถูกมาก
 task.spawn(function()
-    local doneFor = nil
+    local nextTry = 0
 
     while ALIVE do
         task.wait(3)
 
         local atLobby = inMainLobby() or inLobby()
-        if not atLobby then
-            doneFor = nil
-
-        elseif OPT.autoLoadout and macro and currentName ~= doneFor then
-            if loadoutMatches() then
-                doneFor = currentName
-            else
+        if atLobby and OPT.autoLoadout and macro and os.clock() >= nextTry then
+            if not loadoutMatches() then
                 local ok, sent = applyLoadout()
-                if ok then
-                    doneFor = currentName
-                    if (sent or 0) > 0 then
-                        status = ("Equipped the macro's towers (%d)"):format(sent)
+                if ok and (sent or 0) > 0 then
+                    status = ("Equipped the macro's towers (%d)"):format(sent)
+                end
+                --  ให้เกมกับเซิร์ฟเวอร์ตามทันก่อนตรวจรอบใหม่
+                nextTry = os.clock() + 6
+            end
+        end
+    end
+end)
+
+-- ── อัปสกิลเองที่ล็อบบี้ ─────────────────────────
+--
+--  ต้นไม้สกิลอยู่ในล็อบบี้หลัก ไม่เกี่ยวกับมาโครหรือการเล่นเลย
+--  ซื้อด้วย  Network.Skills["RF:Purchase"]:InvokeServer("7")
+--  ตัวเลขในเครื่องหมายคำพูดคือรหัสโหนด ตอบกลับมาเป็น true (ดักของจริงมาแล้ว)
+--
+--  ⚠ เลเวลสกิลตอนอยู่ล็อบบี้ไม่ได้อยู่ที่ GameState.Skills
+--  ที่นั่นเป็นตารางว่างเปล่าตลอดเวลาที่อยู่ล็อบบี้ (ยืนยันจาก Debug TDS Skills)
+--  SkillsUtil.skill() จึงคืน 0 ให้ทุกตัว ใช้ไม่ได้เลย
+--  ของจริงอยู่ที่  Cache("MigratedSkills.Data")._data[ชื่อโหนด]
+--  ส่วนเหรียญอยู่ที่ Cache("Values.Coins")._data
+--
+--  และเปิดหรือไม่เปิดหน้าต่างสกิลไว้ ค่าเหมือนกันเป๊ะ ไม่ต้องเปิดก่อน
+local skillsData, skillsEnum, skillsCache = nil, nil, nil
+
+local function skillModules()
+    if skillsData == nil then
+        local ok, mod = pcall(function() return require(ReplicatedStorage.Shared.Data.Skills) end)
+        skillsData = (ok and type(mod) == "table") and mod or false
+    end
+    if skillsEnum == nil then
+        local ok, mod = pcall(function() return require(ReplicatedStorage.Shared.Modules.Enum) end)
+        skillsEnum = (ok and type(mod) == "table") and mod or false
+    end
+    if skillsCache == nil then
+        local ok, mod = pcall(function() return require(ReplicatedStorage.Client.Modules.Cache) end)
+        skillsCache = (ok and type(mod) == "function") and mod or false
+    end
+    return skillsData or nil, skillsEnum or nil, skillsCache or nil
+end
+
+--  อ่านค่าที่อยู่ในแคชของฝั่งไคลเอนต์
+--  ตัวแคชคืนกล่องที่มีค่าจริงอยู่ใน ._data ไม่ใช่คืนค่าตรงๆ
+local function cacheValue(key)
+    local _, _, Cache = skillModules()
+    if not Cache then return nil end
+    local ok, box = pcall(Cache, key)
+    if not ok or type(box) ~= "table" then return nil end
+    return box._data
+end
+
+local function skillCoins()
+    return tonumber(cacheValue("Values.Coins")) or 0
+end
+
+local function skillLevels()
+    local d = cacheValue("MigratedSkills.Data")
+    return type(d) == "table" and d or {}
+end
+
+--  ชื่อสายของโหนด  category ที่เก็บไว้เป็นตัวเลข ต้องแปลงกลับเป็นชื่อ
+local skillCatName = {}
+
+local function categoryOf(node)
+    local cat = node and node.category
+    if cat == nil then return nil end
+
+    if skillCatName[cat] then return skillCatName[cat] end
+
+    local _, E = skillModules()
+    local group = E and E.SkillTreeCategory
+    if type(group) == "table" then
+        for k, v in pairs(group) do
+            if v == cat and type(k) == "string" then
+                skillCatName[cat] = k
+                return k
+            end
+        end
+    end
+    skillCatName[cat] = "Category " .. tostring(cat)
+    return skillCatName[cat]
+end
+
+--  โหนดทั้งหมดพร้อมสภาพปัจจุบัน
+--
+--  คืนทุกตัวเสมอ ไม่กรองในนี้ เพราะ UI ต้องใช้รายชื่อสายด้วย
+--  ส่วนการตัดสินว่าซื้อได้ไหมทำที่ผู้เรียก จะได้เห็นเหตุผลชัดๆ
+local function skillNodes()
+    local S = skillModules()
+    if not (S and type(S.nodes) == "table") then return {} end
+
+    local _, E = skillModules()
+    local toName = E and E.SkillTreeNode and E.SkillTreeNode.ToString
+    local levels = skillLevels()
+
+    local out = {}
+    for id, node in pairs(S.nodes) do
+        local name = nil
+        if type(toName) == "function" then
+            local ok, n = pcall(toName, id)
+            if ok then name = n end
+        end
+
+        local lv = tonumber(name and levels[name]) or 0
+        local cap = tonumber(node.skillLevelCap)
+
+        --  ราคาของ "ขั้นถัดไป" ไม่ใช่ขั้นที่มีอยู่แล้ว
+        local cost, currency
+        pcall(function()
+            if type(node.costPerLevel) == "function" then
+                local c = node.costPerLevel(lv + 1)
+                if type(c) == "table" then cost, currency = tonumber(c.amount), c.currency end
+            end
+        end)
+
+        --  ต้องปลดตัวก่อนหน้าถึงระดับที่กำหนดก่อน ไม่งั้นซื้อไม่ได้
+        local locked, needTxt = false, nil
+        if node.previousNode ~= nil then
+            local pname
+            if type(toName) == "function" then
+                local ok, n = pcall(toName, node.previousNode)
+                if ok then pname = n end
+            end
+            local plv  = tonumber(pname and levels[pname]) or 0
+            local need = tonumber(node.previousNodeLevel) or 0
+            if plv < need then
+                locked = true
+                local p = S.nodes[node.previousNode]
+                needTxt = ("needs %s lv %d"):format(
+                    (p and p.displayName) or tostring(pname), need)
+            end
+        end
+
+        table.insert(out, {
+            id       = id,
+            key      = name,
+            name     = node.displayName or tostring(name),
+            level    = lv,
+            cap      = cap,
+            cost     = cost,
+            currency = currency,
+            category = categoryOf(node),
+            locked   = locked,
+            needTxt  = needTxt,
+            maxed    = (cap and lv >= cap) or false,
+        })
+    end
+    return out
+end
+
+--  ซื้อสกิลหนึ่งขั้น
+local function buySkill(id)
+    local ok, reply = pcall(function()
+        local net = ReplicatedStorage:FindFirstChild("Network")
+        local sk  = net and net:FindFirstChild("Skills")
+        local rf  = sk and sk:FindFirstChild("RF:Purchase")
+        if not rf then return nil end
+        return rf:InvokeServer(tostring(id))
+    end)
+    return ok and reply == true
+end
+
+--  ⚠ ความเร็วถูกจำกัดด้วยแคช ไม่ใช่ด้วยเซิร์ฟเวอร์
+--
+--  รอบแรกผมตั้งหน่วงคงที่สองวินาทีหลังซื้อสำเร็จ ซึ่งช้ากว่าที่จำเป็นมาก
+--  เพราะแคชอัปเดตเร็วกว่านั้นเยอะ แต่จะตัดหน่วงทิ้งเลยก็ไม่ได้
+--  ถ้าอ่านเลเวลก่อนแคชตามทัน จะเห็นเลขเก่าแล้วซื้อตัวเดิมซ้ำด้วยราคาที่ผ่านไปแล้ว
+--
+--  ทางที่ถูกคือ "รอจนเลเวลขยับจริง" แทนการนั่งนับวินาที
+--  ปกติมาถึงในเสี้ยววินาที ก็ไปต่อทันที ไม่ต้องรอเผื่อ
+task.spawn(function()
+    local nextTry = 0
+
+    while ALIVE do
+        task.wait(0.25)
+
+        if OPT.autoSkill and inMainLobby() and os.clock() >= nextTry then
+            local coins = skillCoins()
+            local pick  = nil
+
+            for _, n in ipairs(skillNodes()) do
+                --  ข้ามตัวที่ตัน ตัวที่ยังล็อก และตัวที่ยังจ่ายไม่ไหว
+                local usable = (not n.maxed) and (not n.locked)
+                    and n.cost and n.cost > 0
+                    and n.currency == "coins" and coins >= n.cost
+
+                --  เลือกสายไว้ก็เอาเฉพาะสายนั้น ไม่เลือกเลย = เอาทุกสาย
+                if usable and next(OPT.skillPick or {}) then
+                    usable = n.category and OPT.skillPick[n.category] == true
+                end
+
+                --  ถูกที่สุดมาก่อน เท่ากันก็สลับกันบ้างจะได้ไม่ไปกองที่ตัวเดียว
+                if usable then
+                    if not pick or n.cost < pick.cost
+                        or (n.cost == pick.cost and math.random() < 0.5) then
+                        pick = n
+                    end
+                end
+            end
+
+            if pick then
+                if buySkill(pick.id) then
+                    status = ("Skill up: %s → lv %d (%d coins)")
+                        :format(pick.name, pick.level + 1, pick.cost)
+
+                    --  รอจนเลเวลของตัวที่เพิ่งซื้อขยับจริง แล้วไปต่อทันที
+                    --  เร็วกว่านั่งนับวินาที และปลอดภัยกว่าการไม่รอเลย
+                    local key   = pick.key
+                    local until_ = os.clock() + 3
+                    while key and os.clock() < until_ do
+                        local lv = tonumber(skillLevels()[key]) or 0
+                        if lv > pick.level then break end
+                        task.wait(0.1)
+                    end
+                    nextTry = 0
+                else
+                    --  เซิร์ฟเวอร์ไม่รับ เว้นระยะยาวขึ้นกันยิงรัว
+                    --  เหตุผลที่พบบ่อยคือเงินไม่พอจริงๆ ซึ่งต้องรอเล่นเกมเก็บเพิ่ม
+                    nextTry = os.clock() + 10
+                end
+            end
+        end
+    end
+end)
+
+-- ── ใช้ของในสนามเอง ──────────────────────────────
+--
+--  สองเงื่อนไขตามที่ผู้ใช้เลือก
+--    ศัตรูกองกันถึงจำนวนที่ตั้งไว้    ยิงลงกลางกอง คุ้มที่สุด
+--    เลือดฐานต่ำกว่าที่ตั้งไว้        ยิงทันทีไม่ต้องรอกอง ตอนนั้นเสียอะไรก็คุ้ม
+--
+--  เล็งที่ "ตัวที่มีเพื่อนรอบตัวเยอะที่สุด" ไม่ใช่จุดกึ่งกลางของทั้งกลุ่ม
+--  เพราะถ้าศัตรูแยกเป็นสองกอง กึ่งกลางจะไปตกตรงที่ว่างระหว่างกอง
+--
+--  ⚠ ยังไม่แตะของที่ต้องวางใกล้ทาวเวอร์อย่างธง
+--  ธงบัฟทาวเวอร์ในรัศมี วางกลางฝูงศัตรูจึงไม่ได้ประโยชน์
+--  ตอนนี้จะข้ามชิ้นที่ผู้ใช้ไม่ได้เลือกไว้ใน itemPick
+--  ถ้าอยากให้จัดการธงด้วย บอกได้ ผมทำเพิ่มให้เป็นกฎแยก
+task.spawn(function()
+    local lastUse = 0
+    local itemLastUse = {}    -- ชนิด → เวลาที่ใช้ล่าสุด เอาไว้เวียนคิวให้ทั่วถึง
+
+    while ALIVE do
+        task.wait(1)
+
+        if OPT.autoItem and inGame() then
+            local gap = tonumber(OPT.itemEvery) or 20
+            if os.clock() - lastUse >= gap then
+
+                --  มีอะไรให้ใช้บ้าง อ่านจากช่องที่ผู้เล่นใส่มาจริง
+                local pool = {}
+                pcall(function()
+                    resolveCashEntity()
+                    local b = cashEntity
+                    local eq = b and b.EquippedConsumables
+                    if type(eq) == "table" then
+                        for _, name in pairs(eq) do
+                            if type(name) == "string" and name ~= "" then
+                                local allow = true
+                                if next(OPT.itemPick or {}) then
+                                    allow = OPT.itemPick[name] == true
+                                end
+                                if allow then table.insert(pool, name) end
+                            end
+                        end
+                    end
+                end)
+
+                if #pool > 0 then
+                    local why = nil
+
+                    --  เลือดฐานต่ำ มาก่อนเสมอ ตอนนั้นไม่ต้องรอให้กองแล้ว
+                    local cur, max = baseHealth()
+                    if cur and max and max > 0 then
+                        local pct = cur / max * 100
+                        if pct <= (tonumber(OPT.itemHpPercent) or 50) then
+                            why = ("base health %.0f%%"):format(pct)
+                        end
+                    end
+
+                    local spot, n = densestSpot(tonumber(OPT.itemPackRadius) or 12)
+                    if not why and spot and n >= (tonumber(OPT.itemMinPack) or 8) then
+                        why = ("%d enemies packed"):format(n)
+                    end
+
+                    --  เลือดต่ำแต่ยังไม่มีศัตรูให้เล็ง ก็ยังไม่มีประโยชน์ที่จะยิง
+                    if why and spot then
+                        --  ⚠ เดิมหยิบ pool[1] ตัวเดียวเสมอ นี่คือเหตุที่ธงไม่เคยถูกใช้
+                        --
+                        --  รายชื่อมาจาก pairs ซึ่งไม่เรียงลำดับ ตัวแรกจึงเป็นตัวไหนก็ได้
+                        --  ถ้าบังเอิญเป็น AirStrike ธงก็ไม่มีวันได้คิวเลยทั้งเกม
+                        --  และถ้าตัวแรกใช้ไม่ได้ตอนนั้น ก็จบรอบไปเฉยๆ ไม่ลองตัวอื่นด้วย
+                        --
+                        --  เปลี่ยนเป็นเวียนตามลำดับ "ตัวที่ไม่ได้ใช้มานานที่สุดมาก่อน"
+                        --  แล้วไล่ลองจนกว่าจะมีตัวหนึ่งยิงออก ของทุกชิ้นจึงได้ใช้จริง
+                        table.sort(pool, function(x, y)
+                            return (itemLastUse[x] or 0) < (itemLastUse[y] or 0)
+                        end)
+
+                        for _, kind in ipairs(pool) do
+                            --  ของบัฟทาวเวอร์ไปคนละที่กับของทำดาเมจ
+                            --  ธงต้องลงกลางกลุ่มทาวเวอร์ที่ยิงจริง ไม่ใช่กลางฝูงศัตรู
+                            --  และไม่ส่งข้อมูลเส้นทางไปด้วย เพราะไม่ได้วางบนทาง
+                            local target, withPath = spot, true
+                            if isTowerBuffItem(kind) then
+                                --  ไม่มีตัวยิงให้บัฟ ข้ามชิ้นนี้ไปลองชิ้นถัดไป
+                                --  ไม่ใช่เลิกทั้งรอบเหมือนของเดิม
+                                target, withPath = towerCluster(), false
+                            end
+
+                            if target and fireItem(kind, target, withPath) then
+                                itemLastUse[kind] = os.clock()
+                                lastUse = os.clock()
+                                status = ("Used %s — %s"):format(kind, why)
+                                break
+                            end
+                        end
                     end
                 end
             end
@@ -6186,7 +8377,22 @@ end
 --    1. ต้องมีตัวยิงขั้นต่ำก่อน   เวฟแรกๆ ไม่มีอะไรยิงเลยคือตายตั้งแต่ยังไม่ได้เริ่ม
 --    2. เลยเวฟที่กำหนดแล้วเลิก   ช่วงท้ายเกมฟาร์มไม่มีเวลาคืนทุนแล้ว
 --    3. บ้านเริ่มโดนตี           เสียเลือดแล้วแปลว่ากำลังยิงไม่ทัน ต้องเสริมทันที
+--  ตอนนี้ยังควรวางฟาร์มเพิ่มไหม
+--
+--  ⚠ เปิด Auto sell farm ไว้แล้วถึงเวฟขาย ต้องเลิกวางฟาร์มด้วย
+--  ไม่งั้นจะกลายเป็นวงจรไม่รู้จบ — ตัวขายขายทิ้ง ตัววางเห็นที่ว่างก็วางใหม่
+--  ตัวขายเห็นฟาร์มก็ขายอีก วนแบบนี้ทั้งเวฟ เสียเงินค่าวางไปเปล่าๆ ทุกรอบ
+--
+--  ถึงเวฟขายแล้วคือช่วงที่ฟาร์มไม่มีเวลาคืนทุนอีกต่อไป การวางเพิ่มจึงไม่มีเหตุผลอยู่แล้ว
+local function farmPlaceOK()
+    if OPT.sellFarm and (getWave() or 0) >= (OPT.sellFarmWave or 25) then
+        return false
+    end
+    return true
+end
+
 local function farmFirstOK()
+    if not farmPlaceOK() then return false, "selling farms now" end
     if not OPT.focusFarm then return false, "off" end
 
     local w = getWave() or 0
@@ -6317,7 +8523,7 @@ local function apUpgradeRound()
         if not ((autoPlay or posPlay) and ALIVE) then break end
 
         if tLevel(m) == low then
-            local cost = upgradeCost(m)
+            local cost = upgradeCost(m, a.path)
             --  รู้ราคาก็รอให้เงินพอ ไม่รู้ก็ลองยิงดู
             --  ตัวที่ไม่ใช่ฟาร์มต้องเหลือเงินกันไว้ให้ฟาร์มด้วย
             local need = cost or 0
@@ -6785,7 +8991,7 @@ local function posPlayLoop()
 
                         --  วงฟาร์มมาก่อน ตามหลักของ Focus farm
                         --  ฟาร์มยิ่งลงเร็วยิ่งคืนทุนเร็ว ตัวตีตามมาทีหลังยังทัน
-                        if posFarmOn and farmCenter() then
+                        if posFarmOn and farmCenter() and farmPlaceOK() then
                             while fidx <= #fspots and not spotFree(fspots[fidx].pos, taken) do
                                 fidx = fidx + 1
                             end
@@ -6932,7 +9138,10 @@ local function posPlayLoop()
                                 if slotTower[slot] then
                                     local isF = isFarm(slotTower[slot].name)
                                     --  โหมดฟาร์มก่อน: รอบนี้รับเฉพาะฟาร์ม
-                                    if not (farmSeparate and isF) and not (farmOnly and not isF) then
+                                    --  ถึงเวฟขายฟาร์มแล้วก็ไม่รับฟาร์มเลย ขายแล้ววางใหม่คือวนเปล่า
+                                    if not (farmSeparate and isF)
+                                        and not (farmOnly and not isF)
+                                        and not (isF and not farmPlaceOK()) then
                                         local info = slotInfo(slot)
                                         local cost = info and info.cost or 0
                                         local cd   = info and info.cooldown or 0
@@ -7063,7 +9272,8 @@ local function posPlayLoop()
 
                                 for _, slot in ipairs(live) do
                                     if slotTower[slot]
-                                        and not (sepF and isFarm(slotTower[slot].name)) then
+                                        and not (sepF and isFarm(slotTower[slot].name))
+                                        and not (isFarm(slotTower[slot].name) and not farmPlaceOK()) then
                                         local inf = slotInfo(slot)
                                         local c   = inf and inf.cost or 0
                                         local cd  = inf and inf.cooldown or 0
@@ -7162,7 +9372,7 @@ task.spawn(function()
     end
 end)
 
-local function autoVoteLoop()
+autoVoteLoop = function()
     voteGen = voteGen + 1
     local myGen = voteGen
 
@@ -7900,12 +10110,24 @@ GENV[HUB_KEY].stop = function()
 
     --  ปุ่มลอยเป็น ScreenGui แยกต่างหาก ปิดหน้าต่างไม่ได้ลบมันไปด้วย
     --  ไม่เก็บกวาดจะเหลือปุ่มค้างซ้อนกันทุกครั้งที่รันทับ
+    --  ⚠ ชื่อจริงคือ OpenUi  สองชื่อที่เคยเขียนไว้ไม่ตรงกับของจริงเลย
+    --
+    --  OpenUiBtn เป็นชื่อที่ลงทะเบียนกับตัวจัดการปุ่มลอย ไม่ใช่ชื่อ ScreenGui
+    --  ส่วน ToggleUI เป็นชื่อเก่าจากรุ่นก่อนที่ไม่มีแล้ว
+    --  ผลคือกด Unload แล้วปุ่มยังค้างอยู่ตลอด แล้วรันใหม่ก็ได้ปุ่มเพิ่มอีกอัน
+    --  เก็บสองชื่อเดิมไว้ด้วย เผื่อมีของค้างจากรุ่นเก่าในเครื่องผู้ใช้
     pcall(function()
-        for _, g in ipairs(LocalPlayer:FindFirstChild("PlayerGui"):GetChildren()) do
-            if g:IsA("ScreenGui") and (g.Name == "OpenUiBtn" or g.Name == "ToggleUI") then
-                g:Destroy()
+        local function sweep(root)
+            if not root then return end
+            for _, g in ipairs(root:GetChildren()) do
+                if g:IsA("ScreenGui") and (g.Name == "OpenUi"
+                    or g.Name == "OpenUiBtn" or g.Name == "ToggleUI") then
+                    g:Destroy()
+                end
             end
         end
+        sweep(LocalPlayer:FindFirstChild("PlayerGui"))
+        if gethui then pcall(function() sweep(gethui()) end) end
     end)
 end
 
@@ -8011,15 +10233,13 @@ MapToggle = secVote:AddToggle("AutoVoteMap", {
     Default = false,
     Description = "The map will be selected and voted on automatically",
     Callback = function(v)
-        autoVote = v and true or false
-        if autoVote then
+        voteByMap = v and true or false
+        if voteByMap and voteRandom then
             --  เปิดตัวเลือกแมพเอง = ปิดโหมดสุ่ม สองอันนี้ขัดกันโดยธรรมชาติ
-            if voteRandom then
-                voteRandom = false
-                uiSet(RandomToggle, false)
-            end
-            autoVoteLoop()
+            voteRandom = false
+            uiSet(RandomToggle, false)
         end
+        syncVote()
     end,
 })
 
@@ -8032,18 +10252,12 @@ RandomToggle = secVote:AddToggle("AutoVoteMapRandom", {
     --  แยกลูปจะกลายเป็นสองตัวแย่งกันโหวตแล้วยกเลิกโหวตของกันเอง
     Callback = function(v)
         voteRandom = v and true or false
-
-        if voteRandom then
-            --  เปิดสุ่ม = ปิดตัวที่เลือกแมพเอง สองอันนี้ขัดกันโดยธรรมชาติ
-            if not autoVote then
-                autoVote = true
-                autoVoteLoop()
-            end
+        if voteRandom and voteByMap then
+            --  เปิดสุ่ม = ปิดตัวที่เลือกแมพเอง
+            voteByMap = false
             uiSet(MapToggle, false)
-        else
-            --  ปิดสุ่มแล้วก็ปิดลูปด้วย ถ้าผู้ใช้ไม่ได้เปิดตัวเลือกแมพเองไว้
-            autoVote = false
         end
+        syncVote()
     end,
 })
 
@@ -8150,6 +10364,274 @@ secGame:AddToggle("AutoReturnToLobby", {
         end
     end,
 })
+
+-- ── อัปสกิลเองที่ล็อบบี้ ─────────────────────────
+local secSkill = Tabs.game:AddSection("Auto Skill Tree", "solar/star-fall-bold")
+
+--  ⚠ เซฟผ่านตัวจัดการคอนฟิกปกติไม่ได้ ด้วยเหตุผลเดียวกับช่องเลือกไอเทม
+--  รายชื่อสายเติมตอนรันไทม์ ตอนตัวโหลดคอนฟิกทำงานรายการยังว่าง
+--  มันจึงคืนค่าที่เลือกไว้ไม่ได้ ต้องเก็บเอง
+local SKILL_PICK_FILE = "FluentShadowX/skillpick.json"
+
+local function saveSkillPick()
+    pcall(function()
+        if not isfolder("FluentShadowX") then makefolder("FluentShadowX") end
+        local list = {}
+        for name, on in pairs(OPT.skillPick or {}) do
+            if on == true then table.insert(list, name) end
+        end
+        table.sort(list)
+        writefile(SKILL_PICK_FILE, HttpService:JSONEncode(list))
+    end)
+end
+
+local function loadSkillPick()
+    local out = {}
+    pcall(function()
+        if not isfile(SKILL_PICK_FILE) then return end
+        local t = HttpService:JSONDecode(readfile(SKILL_PICK_FILE))
+        if type(t) ~= "table" then return end
+        for _, name in ipairs(t) do
+            if type(name) == "string" and name ~= "" then out[name] = true end
+        end
+    end)
+    return out
+end
+
+OPT.skillPick = loadSkillPick()
+
+--  รายชื่อสายมาจากตัวเกม ไม่ได้พิมพ์เองไว้ในโค้ด
+--  เกมเพิ่มสายใหม่เมื่อไหร่ก็ขึ้นเองโดยไม่ต้องแก้อะไร
+local skillDropdown = secSkill:AddDropdown("SkillPaths", {
+    Title = "Select paths",
+    Icon = "solar/routing-2-bold",
+    Multi = true,
+    Values = { },
+    Default = {},
+    Description = "Leave empty to use every path",
+    DropdownOutsideWindow = true,
+    Animated = true,
+    Callback = function(v)
+        local pick = {}
+        if type(v) == "table" then
+            for k, on in pairs(v) do
+                if type(k) == "string" and on == true then
+                    pick[k] = true
+                elseif type(on) == "string" and on ~= "" then
+                    pick[on] = true
+                end
+            end
+        end
+        OPT.skillPick = pick
+        saveSkillPick()
+    end,
+})
+
+--  เติมรายชื่อสายให้เองครั้งเดียวพอ สายไม่เปลี่ยนระหว่างเล่น
+task.spawn(function()
+    for _ = 1, 30 do
+        task.wait(2)
+
+        local seen, names = {}, {}
+        for _, n in ipairs(skillNodes()) do
+            if n.category and not seen[n.category] then
+                seen[n.category] = true
+                table.insert(names, n.category)
+            end
+        end
+        table.sort(names)
+
+        if #names > 0 then
+            pcall(function() skillDropdown:SetValues(names) end)
+            --  คืนค่าที่เลือกไว้ เหมือนที่ทำกับช่องเลือกไอเทม
+            --  การเติมรายการล้างสิ่งที่เลือกอยู่ทิ้ง ถ้าไม่คืนก็หายไปเปล่าๆ
+            pcall(function()
+                local keep = {}
+                for _, name in ipairs(names) do
+                    if (OPT.skillPick or {})[name] then keep[name] = true end
+                end
+                if next(keep) then uiSet(skillDropdown, keep) end
+            end)
+            break
+        end
+    end
+end)
+
+local autoSkillToggle = secSkill:AddToggle("AutoSkillTree", {
+    Title = "Auto upgrade skills",
+    Icon = "solar/star-fall-bold",
+    Default = false,
+    Description = "Buys the cheapest available skill while in the main lobby",
+    Callback = function(v)
+        OPT.autoSkill = v and true or false
+    end,
+})
+
+--  อ่านค่าจากตัวปุ่มเป็นระยะ ปัญหาเดียวกับสวิตช์อื่นที่เจอมาแล้ว
+--  ตัวโหลดคอนฟิกตั้งค่าปุ่มให้ แต่ไม่รับประกันว่าจะเรียกฟังก์ชันเบื้องหลัง
+task.spawn(function()
+    task.wait(3)
+    while ALIVE do
+        pcall(function()
+            local v = autoSkillToggle and autoSkillToggle.Value
+            if type(v) == "boolean" and v ~= OPT.autoSkill then
+                OPT.autoSkill = v
+            end
+        end)
+        task.wait(2)
+    end
+end)
+
+local secItems = Tabs.game:AddSection("Auto Use Items", "solar/star-circle-bold")
+
+--  ⚠ ตัวเลือกในช่องนี้เซฟผ่านตัวจัดการคอนฟิกปกติไม่ได้
+--
+--  รายชื่อของสร้างตอนรันไทม์จากช่องที่ผู้เล่นพกมา
+--  ตอนตัวโหลดคอนฟิกทำงาน รายการยังว่างอยู่ มันจึงคืนค่าที่เลือกไว้ไม่ได้เลย
+--  (จะคืนค่าที่ไม่มีอยู่ในรายการได้ยังไง)
+--  และการเติมรายการทีหลังก็ล้างสิ่งที่เลือกอยู่ทิ้งไปด้วย
+--
+--  จึงต้องเก็บเอง ไฟล์เล็กๆ ไฟล์เดียว แล้วคืนค่าหลังเติมรายการเสร็จ
+local ITEM_PICK_FILE = "FluentShadowX/itempick.json"
+
+local function saveItemPick()
+    pcall(function()
+        if not isfolder("FluentShadowX") then makefolder("FluentShadowX") end
+        local list = {}
+        for name, on in pairs(OPT.itemPick or {}) do
+            if on == true then table.insert(list, name) end
+        end
+        table.sort(list)
+        writefile(ITEM_PICK_FILE, HttpService:JSONEncode(list))
+    end)
+end
+
+local function loadItemPick()
+    local out = {}
+    pcall(function()
+        if not isfile(ITEM_PICK_FILE) then return end
+        local t = HttpService:JSONDecode(readfile(ITEM_PICK_FILE))
+        if type(t) ~= "table" then return end
+        for _, name in ipairs(t) do
+            if type(name) == "string" and name ~= "" then out[name] = true end
+        end
+    end)
+    return out
+end
+
+OPT.itemPick = loadItemPick()
+
+--  รายชื่อของมาจากช่องที่ผู้เล่นใส่มาจริง ไม่ใช่ทั้งกระเป๋า
+--  ของในกระเป๋ามีเป็นสิบชิ้นแต่พกลงสนามได้ไม่กี่ช่อง เอามาทั้งหมดก็เลือกไม่ถูก
+local itemsDropdown = secItems:AddDropdown("ItemsList", {
+    Title = "Select Items",
+    Icon = "solar/export-bold",
+    Multi = true,
+    Values = { },
+    Default = {},
+    Description = "Select Items for Auto use items",
+    DropdownOutsideWindow = true,
+    Animated = true,
+    Callback = function(v)
+        --  Multi ส่งมาเป็นตาราง ชื่อ → true
+        --  แต่รับแบบลิสต์ด้วย เผื่อรุ่นของ Fluent ส่งมาคนละทรง
+        --  ถ้าอ่านผิดทรงแล้วได้ตารางว่าง มันจะกลายเป็น "อนุญาตทุกชิ้น" เงียบๆ
+        local pick = {}
+        if type(v) == "table" then
+            for k, on in pairs(v) do
+                if type(k) == "string" and on == true then
+                    pick[k] = true
+                elseif type(on) == "string" and on ~= "" then
+                    pick[on] = true
+                end
+            end
+        end
+        OPT.itemPick = pick
+        saveItemPick()
+    end,
+})
+
+--  เติมรายชื่อให้เองตามของที่พกมา
+--
+--  ผู้เล่นเปลี่ยนของที่พกได้ตลอดตอนอยู่ล็อบบี้ รายการจึงต้องตามให้ทัน
+--  เทียบก่อนว่าเปลี่ยนจริงไหม ไม่งั้นการสั่ง SetValues ทุกสองวินาที
+--  จะไปรีเซ็ตสิ่งที่ผู้ใช้กำลังเลือกอยู่
+task.spawn(function()
+    local lastKey = nil
+
+    while ALIVE do
+        task.wait(2)
+
+        local names = {}
+        pcall(function()
+            resolveCashEntity()
+            local b  = cashEntity
+            local eq = b and b.EquippedConsumables
+            if type(eq) == "table" then
+                for _, name in pairs(eq) do
+                    if type(name) == "string" and name ~= "" then
+                        table.insert(names, name)
+                    end
+                end
+            end
+        end)
+        table.sort(names)
+
+        local key = table.concat(names, "|")
+        if key ~= lastKey and #names > 0 then
+            lastKey = key
+            pcall(function() itemsDropdown:SetValues(names) end)
+
+            --  คืนค่าที่เลือกไว้ทันทีหลังเติมรายการ
+            --
+            --  การเติมรายการล้างสิ่งที่เลือกอยู่ทิ้ง ถ้าไม่คืนกลับ
+            --  ทุกสองวินาทีที่ของในช่องเปลี่ยน สิ่งที่ผู้ใช้เพิ่งเลือกจะหายไปเอง
+            --  และคัดเฉพาะชื่อที่มีอยู่จริงในรายการตอนนี้
+            --  ของที่เคยเลือกไว้แต่ตอนนี้ไม่ได้พกมา ก็ไม่ควรค้างอยู่
+            pcall(function()
+                local keep = {}
+                for _, name in ipairs(names) do
+                    if (OPT.itemPick or {})[name] then keep[name] = true end
+                end
+                --  ใช้ตัวห่อ ไม่เรียก SetValue ตรงๆ
+                --  Fluent ใช้ชื่อนี้ ไลบรารีอื่นใช้ Set ตัวห่อรู้จักทั้งคู่
+                if next(keep) then uiSet(itemsDropdown, keep) end
+            end)
+        end
+    end
+end)
+
+local autoItemToggle = secItems:AddToggle("AutoUseItems", {
+    Title = "Auto use items",
+    Icon = "solar/restart-bold",
+    Default = false,
+    Description = "Use selected items automatically",
+    Callback = function(v)
+        OPT.autoItem = v and true or false
+    end,
+})
+
+--  ⚠ สวิตช์ติดค้างไว้แล้วรันสคริปต์ใหม่ ต้องทำงานเลย ไม่ใช่รอให้ปิดเปิด
+--
+--  ตัวโหลดคอนฟิกตั้งค่าให้ตัวมันเอง แต่ไม่รับประกันว่าจะเรียก Callback ให้ด้วย
+--  ถ้าไม่เรียก OPT.autoItem ก็ค้างเป็น false ทั้งที่ปุ่มบนจอติดอยู่
+--  ผู้ใช้เห็นปุ่มติดแต่ไม่มีอะไรเกิดขึ้น ต้องปิดแล้วเปิดเองถึงจะทำงาน
+--  ซึ่ง AFK ข้ามคืนทำแบบนั้นไม่ได้
+--
+--  ปัญหาเดียวกับที่เคยเจอกับ auto vote map มาแล้ว จึงกันไว้ตั้งแต่ต้น
+--  อ่านค่าจากตัวปุ่มเองเป็นระยะ ถ้าไม่ตรงกับที่จำไว้ก็ปรับตาม
+task.spawn(function()
+    task.wait(3)
+    while ALIVE do
+        pcall(function()
+            local v = autoItemToggle and autoItemToggle.Value
+            if type(v) == "boolean" and v ~= OPT.autoItem then
+                OPT.autoItem = v
+            end
+        end)
+        task.wait(2)
+    end
+end)
 
 -- ═══════════════════════════════════════════════════
 --  TAB : AUTO PLAY
@@ -9355,6 +11837,49 @@ task.spawn(function()
     end
 end)
 
+-- ── เตือนตอนเล่นผิดด่านหรือผิดโหมด ───────────────
+--
+--  มาโครผูกกับด่านและโหมดที่อัดไว้อย่างแยกกันไม่ออก
+--    ด่านต่างกัน   พิกัดที่อัดไว้ไม่มีอยู่จริงบนแผนที่ใหม่ วางไม่ขึ้นสักตัว
+--    โหมดต่างกัน   ศัตรูเลือดคนละเรื่อง จังหวะเวฟคนละเรื่อง เงินเข้าคนละอัตรา
+--
+--  ความต่างของเลือดไม่ใช่เรื่องเล็ก จากฐานข้อมูลศัตรู Brute ตัวเดียวกัน
+--      โหมดง่าย 10,000   Trial 120,000   ต่างกันสิบสองเท่า
+--  มาโครที่อัดในโหมดง่ายเอาไปเล่นโหมดยากคือแพ้แน่นอน
+--
+--  เตือนอย่างเดียว ไม่บล็อก ผู้ใช้อาจตั้งใจลองก็ได้
+--  ทำงานเบื้องหลังตลอด ไม่ต้องมีปุ่มเปิดปิด
+local mismatchMsg = ""
+
+task.spawn(function()
+    while ALIVE do
+        task.wait(2)
+
+        local msg = ""
+        pcall(function()
+            if not (macro and inGame()) then return end
+
+            local nowMap  = getMapName()
+            local nowMode = getDifficulty()
+
+            local bad = {}
+            if macro.map and macro.map ~= "?" and nowMap ~= "?"
+                and macro.map ~= nowMap then
+                table.insert(bad, ("map %s → %s"):format(macro.map, nowMap))
+            end
+            if macro.mode and macro.mode ~= "?" and nowMode ~= "?"
+                and macro.mode ~= nowMode then
+                table.insert(bad, ("mode %s → %s"):format(macro.mode, nowMode))
+            end
+
+            if #bad > 0 then
+                msg = "⚠ Not what this macro recorded: " .. table.concat(bad, " · ")
+            end
+        end)
+        mismatchMsg = msg
+    end
+end)
+
 task.spawn(function()
     while ALIVE do
         pcall(function()
@@ -9365,7 +11890,8 @@ task.spawn(function()
                 myTowerCount(),
                 currentName ~= "" and currentName or T("NONE_SEL"),
                 macro and #macro.actions or 0,
-                loadoutMsg ~= "" and ("\n" .. loadoutMsg) or "",
+                (loadoutMsg ~= "" and ("\n" .. loadoutMsg) or "")
+                    .. (mismatchMsg ~= "" and ("\n" .. mismatchMsg) or ""),
                 lastError ~= "" and ("\n" .. lastError) or ""))
         end)
         task.wait(0.5)
@@ -9447,6 +11973,38 @@ end
 
 SaveManager:LoadAutoloadConfig()
 
+--  ── ปลุกระบบที่เปิดค้างไว้ในคอนฟิก ──────────────────
+--
+--  ⚠ โหลดคอนฟิกแล้วสวิตช์ติด แต่ระบบไม่ทำงาน
+--
+--  สวิตช์พวกนี้แบ่งเป็นสองแบบ
+--    แบบเช็คในลูปที่วิ่งอยู่แล้ว  (Anti-AFK, Auto Claim, Hide name ฯลฯ)
+--       พวกนี้ไม่มีปัญหา เพราะลูปอ่านค่าใหม่ทุกรอบอยู่แล้ว
+--    แบบต้องสั่งเริ่มลูปเอง      (Auto Vote, Auto Play, Play Pos, Auto Join)
+--       พวกนี้เริ่มทำงานตอนกดสวิตช์เท่านั้น
+--
+--  ตัวโหลดคอนฟิกตั้งค่าตัวแปรให้ แต่ไม่ได้เรียกลูปให้
+--  ผลคือเปิดค้างไว้แล้วรันสคริปต์ใหม่ สวิตช์ติดแต่ไม่มีอะไรเกิดขึ้น
+--  ต้องปิดแล้วเปิดเองถึงจะทำงาน ซึ่ง AFK ทำแบบนั้นไม่ได้
+--
+--  หน่วงไว้สองวินาทีให้ตัวโหลดคอนฟิกทำงานจนจบก่อน
+--  ลูปพวกนี้มีตัวนับรุ่นกันซ้อนอยู่แล้ว เรียกซ้ำจึงไม่เกิดสองชุด
+task.delay(2, function()
+    pcall(function() if autoVote  then autoVoteLoop()  end end)
+    pcall(function() if autoPlay  then autoPlayLoop()  end end)
+    pcall(function() if posPlay   then posPlayLoop()   end end)
+    pcall(function() if autoJoin  then autoJoinLoop()  end end)
+    pcall(function() if autoBuff  then autoBuffLoop()  end end)
+
+    --  พวกนี้ไม่ใช่ลูป แต่ต้องลงมือทำถึงจะเห็นผล
+    pcall(function() if OPT.perfMode    then perfApply(true)  end end)
+    pcall(function() if OPT.blackScreen then blackApply(true) end end)
+    pcall(function() applyFpsCap(OPT.fpsCap) end)
+    pcall(refreshMarks)
+
+    --  มาโครมีตัวเฝ้าเริ่มให้เองอยู่แล้ว ไม่ต้องเรียกซ้ำ
+end)
+
 --  บันทึกทับเป็นระยะ
 --
 --  10 วินาทีคือจุดที่พอดี: ถี่พอจะไม่เสียค่าที่เพิ่งตั้ง แต่ไม่ถี่จนเขียนไฟล์รัวๆ
@@ -9506,11 +12064,40 @@ FloatingButtonManager:SetFolder("FluentShadowX/Floating")
 FloatingButtonManager:BuildConfigSection(Tabs.Settings)
 FloatingButtonManager:LoadAutoloadConfig()
 
+--  ⚠ รันสคริปต์ซ้ำในเซิร์ฟเวอร์เดิม ต้องไม่ได้ปุ่มเพิ่มมาอีกอัน
+--
+--  ของเดิมสร้าง ScreenGui ใหม่ทุกครั้งที่รัน ปุ่มจึงกองทับกันเรื่อยๆ
+--  ปุ่มเก่ายังผูกอยู่กับหน้าต่างของรอบก่อนซึ่งไม่มีใครใช้แล้ว
+--  กดโดนตัวไหนก็ไม่รู้ และแต่ละอันก็มีลูปหมุนภาพของตัวเองกินเครื่องไปเรื่อยๆ
+--
+--  เก็บกวาดของเก่าก่อนสร้างใหม่ เหลือปุ่มเดียวที่ผูกกับหน้าต่างล่าสุดเสมอ
+--  หาได้ทั้งใน PlayerGui และใน gethui เพราะรอบก่อนอาจวางไว้คนละที่
+do
+    local function sweep(root)
+        if not root then return end
+        for _, d in ipairs(root:GetChildren()) do
+            if d:IsA("ScreenGui") and d.Name == "OpenUi" then
+                pcall(function() d:Destroy() end)
+            end
+        end
+    end
+    sweep(LocalPlayer:FindFirstChild("PlayerGui"))
+    if gethui then pcall(function() sweep(gethui()) end) end
+end
+
 local toggleGui = Instance.new("ScreenGui")
 toggleGui.Name = "OpenUi"
 toggleGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 toggleGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 toggleGui.ResetOnSpawn = false
+
+--  ต้องอยู่เหนือจอดำ
+--
+--  จอดำตั้ง DisplayOrder ไว้สูงสุดเพื่อคลุมทุกอย่างของเกม
+--  แต่ปุ่มเปิดปิดของเราไม่ควรโดนคลุมด้วย ไม่งั้นเปิดจอดำแล้วกดปุ่มไม่ได้เลย
+--  ต้องปิดสคริปต์ทิ้งอย่างเดียว ซึ่งขัดกับการเปิดจอดำไว้ตอน AFK
+toggleGui.DisplayOrder   = 2147483647
+toggleGui.IgnoreGuiInset = true
 
 local mainBtn = Instance.new("TextButton")
 mainBtn.Name = "OpenButton"
