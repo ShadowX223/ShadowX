@@ -266,6 +266,7 @@ local OPT = {
     blackScreen    = false,
     fpsCap         = 60,
     hideName       = false,
+    streamMode     = false,   -- ปิดทุกอย่างที่ชี้ตัวผู้เล่นได้ สำหรับถ่ายคลิป
     autoLoadout    = true,
     autoUpgrade    = false,
     focusFarm      = false,
@@ -6140,6 +6141,218 @@ task.spawn(function()
     end
 end)
 
+-- ── โหมดถ่ายคลิป ─────────────────────────────────
+--
+--  ปิดทุกอย่างที่ชี้ตัวผู้เล่นได้ ไม่ใช่แค่ป้ายชื่อลอยเหนือหัว
+--  จุดประสงค์คือถ่ายคลิปหรือสตรีมได้โดยไม่มีใครตามไปรายงานบัญชีได้
+--  ครึ่งๆ กลางๆ ไม่มีประโยชน์ ชื่อโผล่ที่เดียวก็จบแล้ว
+--
+--  จุดที่ต้องปิดทั้งหมด (ผู้ใช้ไล่หามาให้ครบ)
+--    ป้ายชื่อลอย    workspace.Nametags.<ชื่อ>.Display
+--    รายชื่อผู้เล่น  ReactUniversalPlayerList.Frame.content[<UserId>].wrapper.frame.username.title
+--    โปรไฟล์ PvE   Frame.profile.pveProfile.content.banner.displayName / .username
+--    โปรไฟล์ PvP   Frame.profile.pvpProfile.content.title.displayName / .username
+--    ตัวละคร       ถอดเครื่องแต่งกายกับเสื้อผ้า แล้วทาสีเขียวทั้งตัว
+--
+--  ⚠ สองโปรไฟล์สลับกันได้ด้วยปุ่ม switchProfile
+--  กดแล้ว pvpProfile มาแทน pveProfile ทันที ถ้าไล่ตามด้วยการวนเช็คทุกวินาที
+--  ชื่อจริงจะโผล่ให้เห็นหนึ่งจังหวะทุกครั้งที่สลับ ซึ่งพอถ่ายติดก็จบ
+--  จึงต้องเกาะสัญญาณ "ข้อความเปลี่ยน" ของแต่ละป้าย แล้วเขียนทับกลับทันที
+--  และเกาะ DescendantAdded ไว้ด้วย เพราะ React สร้างป้ายใหม่ทั้งอันเวลารีเรนเดอร์
+local STREAM_NAME = "Shadow X Hub"
+local STREAM_COLOR = Color3.fromRGB(0, 255, 0)
+
+local streamConns = {}      -- สัญญาณที่ต่อไว้ ต้องตัดให้หมดตอนปิดสวิตช์
+local streamSaved = {}      -- [ป้าย] = ข้อความเดิม เอาไว้คืนค่า
+local streamBody  = {}      -- [ชิ้นส่วน] = สีเดิม
+
+--  ⚠ แตะเฉพาะชื่อของเราเท่านั้น ของคนอื่นห้ามยุ่ง
+--
+--  รายชื่อผู้เล่นแสดงทุกคนในเซิร์ฟเวอร์ และหน้าโปรไฟล์ก็เปิดดูของคนอื่นได้
+--  ถ้าเปลี่ยนหมดทุกป้าย คนอื่นจะกลายเป็น Shadow X Hub ไปด้วยทั้งห้อง
+--  ซึ่งนอกจากไม่ใช่จุดประสงค์แล้ว ยังทำให้ดูรายชื่อไม่รู้เรื่องเลย
+--
+--  วิธีที่แน่นอนที่สุดคือดูที่ "ข้อความในป้ายนั้นคือชื่อเราหรือเปล่า"
+--  ไม่ต้องไปไล่โครงสร้างว่าป้ายไหนเป็นของใคร ซึ่งเปลี่ยนได้ทุกอัปเดต
+--  และครอบคลุมทั้งช่องในรายชื่อและหน้าโปรไฟล์ด้วยกฎเดียว
+local function streamIsMine(txt)
+    if type(txt) ~= "string" or txt == "" then return false end
+    if txt == STREAM_NAME then return false end
+
+    local name = LocalPlayer.Name
+    local disp = LocalPlayer.DisplayName
+
+    --  บางป้ายใส่ @ นำหน้าชื่อผู้ใช้
+    local bare = txt:gsub("^@", "")
+    return bare == name or bare == disp
+end
+
+local function streamIsNameLabel(d)
+    if not d:IsA("TextLabel") then return false end
+    local n = d.Name
+    return n == "title" or n == "username" or n == "displayName"
+end
+
+--  เขียนทับข้อความถ้ายังไม่ตรง
+--  เช็คก่อนเขียนเสมอ ไม่งั้นการเขียนของเราจะไปกระตุ้นสัญญาณของตัวเองไม่รู้จบ
+local function streamMask(d)
+    if not (d and d.Parent) then return end
+    if d.Text == STREAM_NAME then return end
+    --  ไม่ใช่ชื่อเรา ปล่อยไว้
+    if not streamIsMine(d.Text) then return end
+    if streamSaved[d] == nil then streamSaved[d] = d.Text end
+    pcall(function() d.Text = STREAM_NAME end)
+end
+
+--  รูปโปรไฟล์ ซ่อนทั้งฝั่ง PvE และ PvP
+--
+--  รูปหน้าตัวละครชี้ตัวได้พอๆ กับชื่อ บางทีมากกว่าด้วยซ้ำ
+--  เพราะเครื่องแต่งกายในรูปเอาไปค้นหาต่อได้
+--  ซ่อนไม่ลบ จะได้คืนค่าตอนปิดสวิตช์ได้จริง
+--  ⚠ สองฝั่งใช้ชื่อไม่เหมือนกัน
+--      PvE  banner.playerIcon
+--      PvP  title.characterPortrait
+--  ถ้าจับแค่ชื่อเดียว พอสลับไปอีกฝั่งรูปก็โผล่ทันที
+local streamIcons = {}      -- [รูป] = ค่าเดิม
+
+local STREAM_ICON_NAMES = {
+    playerIcon       = true,
+    characterPortrait = true,
+}
+
+local function streamIcon(d, on)
+    if not (d and d.Parent) then return end
+    if not STREAM_ICON_NAMES[d.Name] then return end
+
+    if on then
+        if streamIcons[d] == nil then
+            streamIcons[d] = d.Visible
+        end
+        if d.Visible then pcall(function() d.Visible = false end) end
+    elseif streamIcons[d] ~= nil then
+        pcall(function() d.Visible = streamIcons[d] end)
+    end
+end
+
+local function streamWatch(d)
+    if STREAM_ICON_NAMES[d.Name] then
+        streamIcon(d, true)
+        --  React เปิดกลับเองเวลารีเรนเดอร์ ต้องเกาะสัญญาณไว้เหมือนป้ายชื่อ
+        local okI, connI = pcall(function()
+            return d:GetPropertyChangedSignal("Visible"):Connect(function()
+                if OPT.streamMode then streamIcon(d, true) end
+            end)
+        end)
+        if okI and connI then table.insert(streamConns, connI) end
+        return
+    end
+
+    if not streamIsNameLabel(d) then return end
+    streamMask(d)
+    --  เกาะสัญญาณของป้ายนั้นโดยตรง เร็วกว่าการวนเช็คหลายเท่า
+    --  ตอนสลับโปรไฟล์ ข้อความจะถูกเขียนกลับในเฟรมเดียวกัน ไม่ทันโผล่ให้เห็น
+    local ok, conn = pcall(function()
+        return d:GetPropertyChangedSignal("Text"):Connect(function()
+            if OPT.streamMode then streamMask(d) end
+        end)
+    end)
+    if ok and conn then table.insert(streamConns, conn) end
+end
+
+--  ตัวละคร ถอดของที่ระบุตัวได้แล้วทาสีเขียว
+local function streamBodyApply(on)
+    local char = LocalPlayer.Character
+    if not char then return end
+
+    pcall(function()
+        for _, d in ipairs(char:GetDescendants()) do
+            if on then
+                --  เครื่องแต่งกายกับเสื้อผ้าคือตัวที่ระบุตัวตนได้ชัดที่สุด
+                if d:IsA("Accessory") or d:IsA("Shirt") or d:IsA("Pants")
+                    or d:IsA("ShirtGraphic") or d:IsA("CharacterMesh") then
+                    d:Destroy()
+                elseif d:IsA("BasePart") then
+                    if streamBody[d] == nil then streamBody[d] = d.Color end
+                    d.Color = STREAM_COLOR
+                end
+            else
+                --  คืนได้แค่สี ของที่ถอดไปแล้วคืนไม่ได้ ต้องเกิดใหม่เอง
+                if d:IsA("BasePart") and streamBody[d] ~= nil then
+                    d.Color = streamBody[d]
+                end
+            end
+        end
+    end)
+end
+
+local function streamApply(on)
+    --  ตัดสัญญาณเก่าทิ้งก่อนเสมอ กันการต่อซ้อนกันทุกครั้งที่กดสวิตช์
+    for _, c in ipairs(streamConns) do pcall(function() c:Disconnect() end) end
+    streamConns = {}
+
+    if not on then
+        for d, txt in pairs(streamSaved) do
+            pcall(function() if d and d.Parent then d.Text = txt end end)
+        end
+        streamSaved = {}
+
+        for d in pairs(streamIcons) do streamIcon(d, false) end
+        streamIcons = {}
+
+        streamBodyApply(false)
+        return
+    end
+
+    local gui = LocalPlayer:FindFirstChild("PlayerGui")
+    local list = gui and gui:FindFirstChild("ReactUniversalPlayerList")
+    if list then
+        for _, d in ipairs(list:GetDescendants()) do streamWatch(d) end
+        --  React สร้างป้ายใหม่ทั้งอันเวลารีเรนเดอร์ ต้องดักของใหม่ด้วย
+        local ok, conn = pcall(function()
+            return list.DescendantAdded:Connect(function(d)
+                if OPT.streamMode then task.defer(streamWatch, d) end
+            end)
+        end)
+        if ok and conn then table.insert(streamConns, conn) end
+    end
+
+    streamBodyApply(true)
+end
+
+--  เกิดใหม่แล้วต้องทาสีกับถอดของซ้ำ ตัวละครเป็นคนละตัวกับของเดิม
+task.spawn(function()
+    LocalPlayer.CharacterAdded:Connect(function()
+        task.wait(1)
+        if OPT.streamMode then streamBodyApply(true) end
+    end)
+end)
+
+--  ตาข่ายกันพลาด
+--
+--  สัญญาณครอบคลุมเกือบทุกกรณีแล้ว แต่ถ้าเกมสร้างหน้าต่างรายชื่อใหม่ทั้งอัน
+--  (เช่นตอนเปลี่ยนด่าน) สัญญาณที่ต่อไว้จะตายไปพร้อมของเก่า
+--  วนเช็คห่างๆ ไว้จับกรณีนั้น ไม่ได้ใช้เป็นกลไกหลัก
+task.spawn(function()
+    while ALIVE do
+        task.wait(2)
+        if OPT.streamMode then
+            pcall(function()
+                local gui = LocalPlayer:FindFirstChild("PlayerGui")
+                local list = gui and gui:FindFirstChild("ReactUniversalPlayerList")
+                if list then
+                    for _, d in ipairs(list:GetDescendants()) do
+                        if STREAM_ICON_NAMES[d.Name] and d.Visible then
+                            streamWatch(d)
+                        elseif streamIsNameLabel(d) and streamIsMine(d.Text) then
+                            streamWatch(d)
+                        end
+                    end
+                end
+            end)
+        end
+    end
+end)
+
 -- ── โหมดประหยัดเครื่อง ───────────────────────────
 --
 --  จำของเดิมไว้ทุกชิ้นที่ไปแตะ ปิดสวิตช์แล้วคืนค่าได้จริง ไม่ต้องรีเกม
@@ -11778,6 +11991,20 @@ secPlayers:AddToggle("HideName", {
     Default = false,
     Description = "Hides the floating name above characters",
     Callback = function(v) OPT.hideName = v and true or false end,
+})
+
+secPlayers:AddToggle("StreamMode", {
+    Title = "Streaming mode",
+    Icon = "solar/videocamera-record-bold",
+    Default = false,
+    Description = "Hides your name everywhere and makes your character plain green",
+    Callback = function(v)
+        OPT.streamMode = v and true or false
+        --  ป้ายชื่อลอยใช้สวิตช์เดียวกับ Hide nametags อยู่แล้ว
+        --  เปิดโหมดถ่ายคลิปก็ควรได้ตัวนั้นไปด้วย ไม่ต้องกดสองปุ่ม
+        if OPT.streamMode then OPT.hideName = true end
+        pcall(streamApply, OPT.streamMode)
+    end,
 })
 
 -- ═══════════════════════════════════════════════════
